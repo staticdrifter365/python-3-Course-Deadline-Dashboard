@@ -12,6 +12,24 @@ REMINDER_LABELS = {
     "six_hours_before": "到期前 6 小時",
     "one_hour_before": "到期前 1 小時",
 }
+CHAT_QUESTIONS = [
+    ("course_name", "先告訴我這是哪一門課。", "text"),
+    ("title", "這項作業、考試或報告叫什麼名稱？", "text"),
+    ("category", "請選擇事項類別。", "category"),
+    ("due_date", "到期日期是哪一天？", "date"),
+    ("due_time", "到期時間是幾點？", "time"),
+    ("summary", "公告中最重要的規定是什麼？請簡單摘要。", "summary"),
+    ("source_text", "要保存公告原文嗎？可以貼上，或略過。", "source"),
+]
+CHAT_FIELD_LABELS = {
+    "course_name": "課程名稱",
+    "title": "事項名稱",
+    "category": "類別",
+    "due_date": "到期日期",
+    "due_time": "到期時間",
+    "summary": "公告摘要",
+    "source_text": "公告原文",
+}
 
 
 def parse_due_datetime(event):
@@ -345,12 +363,14 @@ def show_flash_message():
             st.success(message)
 
 
-def save_and_refresh(events, message, warning=False):
+def save_and_refresh(events, message, warning=False, reset_chat=False):
     try:
         save_events(events)
     except OSError as error:
         st.error(str(error))
         return
+    if reset_chat:
+        reset_add_chat()
     st.session_state["flash_message"] = message
     st.session_state["flash_type"] = "warning" if warning else "success"
     st.rerun()
@@ -461,6 +481,30 @@ def render_event_card(event, now):
             )
 
 
+def reset_add_chat():
+    st.session_state["add_chat_step"] = 0
+    st.session_state["add_chat_messages"] = []
+    st.session_state["add_chat_draft"] = {}
+    st.session_state["add_chat_edit_field"] = None
+    st.session_state["add_chat_edit_version"] = (
+        st.session_state.get("add_chat_edit_version", -1) + 1
+    )
+
+
+def record_add_chat_answer(field, value, answer_text):
+    step = st.session_state["add_chat_step"]
+    question = CHAT_QUESTIONS[step][1]
+    st.session_state["add_chat_messages"].append(
+        {"role": "assistant", "content": question}
+    )
+    st.session_state["add_chat_messages"].append(
+        {"role": "user", "content": answer_text}
+    )
+    st.session_state["add_chat_draft"][field] = value
+    st.session_state["add_chat_step"] = step + 1
+    st.rerun()
+
+
 def main():
     st.set_page_config(page_title="課程公告期限儀表板", page_icon="📚", layout="wide")
     st.title("📚 課程公告期限儀表板")
@@ -486,52 +530,258 @@ def main():
         st.error(f"無法讀取期限資料：{error}")
         st.stop()
 
-    st.subheader("新增課業事項")
-    with st.form("add_event_form", clear_on_submit=True):
-        course_name = st.text_input("課程名稱")
-        title = st.text_input("事項名稱")
-        category = st.selectbox("類別", CATEGORIES)
-        due_date = st.date_input("到期日期", value=date.today() + timedelta(days=1))
-        due_time = st.time_input(
-            "到期時間",
-            value=time(23, 59),
-            step=60,
-        )
-        summary = st.text_area("公告重點摘要")
-        source_text = st.text_area("公告原文（選填）")
-        add_submitted = st.form_submit_button("核對並新增")
+    st.subheader("用對話新增課業事項")
+    if "add_chat_step" not in st.session_state:
+        reset_add_chat()
 
-    if add_submitted:
-        new_event = {
-            "course_name": course_name.strip(),
-            "title": title.strip(),
-            "category": category,
-            "due_date": due_date.strftime("%Y-%m-%d"),
-            "due_time": due_time.strftime("%H:%M"),
-            "summary": summary.strip(),
-            "source_text": source_text.strip(),
-        }
-        errors = validate_event(new_event, datetime.now())
-        if errors:
-            for error in errors:
-                st.error(error)
-        else:
-            new_due_datetime = parse_due_datetime(new_event)
-            duplicate_found = find_duplicate_event(
-                events,
-                new_event["course_name"],
-                new_event["title"],
-                new_due_datetime,
-            )
-            if duplicate_found:
-                message = "可能已有相同事項，已新增；請確認清單中是否重複。"
+    for chat_message in st.session_state["add_chat_messages"]:
+        with st.chat_message(chat_message["role"]):
+            st.write(chat_message["content"])
+
+    chat_step = st.session_state["add_chat_step"]
+    if chat_step < len(CHAT_QUESTIONS):
+        field, question, answer_type = CHAT_QUESTIONS[chat_step]
+        with st.chat_message("assistant"):
+            st.write(question)
+            with st.form(f"add_chat_form_{chat_step}"):
+                if answer_type == "text":
+                    answer = st.text_input(
+                        "你的回答",
+                        key=f"add_chat_{field}",
+                    )
+                    submitted = st.form_submit_button(
+                        "傳送",
+                        key=f"add_chat_submit_{field}",
+                    )
+                    skipped = False
+                elif answer_type == "category":
+                    answer = st.selectbox(
+                        "類別",
+                        CATEGORIES,
+                        key=f"add_chat_{field}",
+                    )
+                    submitted = st.form_submit_button(
+                        "下一題",
+                        key=f"add_chat_submit_{field}",
+                    )
+                    skipped = False
+                elif answer_type == "date":
+                    answer = st.date_input(
+                        "到期日期",
+                        value=date.today() + timedelta(days=1),
+                        key=f"add_chat_{field}",
+                    )
+                    submitted = st.form_submit_button(
+                        "下一題",
+                        key=f"add_chat_submit_{field}",
+                    )
+                    skipped = False
+                elif answer_type == "time":
+                    answer = st.time_input(
+                        "到期時間",
+                        value=time(23, 59),
+                        step=60,
+                        key=f"add_chat_{field}",
+                    )
+                    submitted = st.form_submit_button(
+                        "下一題",
+                        key=f"add_chat_submit_{field}",
+                    )
+                    skipped = False
+                elif answer_type == "summary":
+                    answer = st.text_area(
+                        "你的摘要",
+                        key=f"add_chat_{field}",
+                    )
+                    submitted = st.form_submit_button(
+                        "傳送",
+                        key=f"add_chat_submit_{field}",
+                    )
+                    skipped = False
+                else:
+                    answer = st.text_area(
+                        "公告原文（可留白）",
+                        key=f"add_chat_{field}",
+                    )
+                    buttons = st.columns(2)
+                    submitted = buttons[0].form_submit_button(
+                        "傳送",
+                        key=f"add_chat_submit_{field}",
+                    )
+                    skipped = buttons[1].form_submit_button(
+                        "略過",
+                        key=f"add_chat_skip_{field}",
+                    )
+
+        if submitted or skipped:
+            if skipped:
+                answer = ""
+                answer_text = "略過"
+            elif answer_type == "date":
+                answer_text = answer.strftime("%Y-%m-%d")
+            elif answer_type == "time":
+                answer_text = answer.strftime("%H:%M")
             else:
-                message = "課業事項已新增。"
-            save_and_refresh(
-                add_event(events, new_event),
-                message,
-                warning=duplicate_found,
+                answer_text = str(answer).strip()
+
+            if not skipped and field != "source_text" and not answer_text:
+                st.error("這一題需要回答後才能繼續。")
+            else:
+                if answer_type == "category":
+                    answer = answer_text
+                elif answer_type == "date":
+                    answer = answer.strftime("%Y-%m-%d")
+                elif answer_type == "time":
+                    answer = answer.strftime("%H:%M")
+                else:
+                    answer = answer_text
+                record_add_chat_answer(field, answer, answer_text)
+
+    elif st.session_state["add_chat_edit_field"] is not None:
+        draft_event = st.session_state["add_chat_draft"]
+        edit_field = st.session_state["add_chat_edit_field"]
+        question_index = next(
+            index
+            for index, question_data in enumerate(CHAT_QUESTIONS)
+            if question_data[0] == edit_field
+        )
+        _, question, answer_type = CHAT_QUESTIONS[question_index]
+        edit_version = st.session_state["add_chat_edit_version"]
+
+        with st.chat_message("assistant"):
+            st.write(f"修改「{CHAT_FIELD_LABELS[edit_field]}」")
+            st.write(question)
+            with st.form(f"edit_chat_form_{edit_field}_{edit_version}"):
+                if answer_type == "text":
+                    answer = st.text_input(
+                        "你的回答",
+                        value=draft_event[edit_field],
+                        key=f"edit_chat_{edit_field}_{edit_version}",
+                    )
+                elif answer_type == "category":
+                    answer = st.selectbox(
+                        "類別",
+                        CATEGORIES,
+                        index=CATEGORIES.index(draft_event[edit_field]),
+                        key=f"edit_chat_{edit_field}_{edit_version}",
+                    )
+                elif answer_type == "date":
+                    answer = st.date_input(
+                        "到期日期",
+                        value=date.fromisoformat(draft_event[edit_field]),
+                        key=f"edit_chat_{edit_field}_{edit_version}",
+                    )
+                elif answer_type == "time":
+                    answer = st.time_input(
+                        "到期時間",
+                        value=datetime.strptime(
+                            draft_event[edit_field],
+                            "%H:%M",
+                        ).time(),
+                        step=60,
+                        key=f"edit_chat_{edit_field}_{edit_version}",
+                    )
+                else:
+                    label = "你的摘要" if edit_field == "summary" else "公告原文"
+                    answer = st.text_area(
+                        label,
+                        value=draft_event[edit_field],
+                        key=f"edit_chat_{edit_field}_{edit_version}",
+                    )
+                buttons = st.columns(2)
+                submitted = buttons[0].form_submit_button(
+                    "儲存修改",
+                    key=f"edit_chat_save_{edit_field}_{edit_version}",
+                )
+                cancelled = buttons[1].form_submit_button(
+                    "返回摘要",
+                    key=f"edit_chat_cancel_{edit_field}_{edit_version}",
+                )
+
+        if submitted:
+            if answer_type == "date":
+                answer_text = answer.strftime("%Y-%m-%d")
+            elif answer_type == "time":
+                answer_text = answer.strftime("%H:%M")
+            else:
+                answer_text = str(answer).strip()
+
+            if edit_field != "source_text" and not answer_text:
+                st.error("這一題需要回答後才能繼續。")
+            else:
+                draft_value = answer_text
+                if answer_type == "source" and not answer_text:
+                    answer_text = "略過"
+                draft_event[edit_field] = draft_value
+                message_index = question_index * 2 + 1
+                st.session_state["add_chat_messages"][message_index][
+                    "content"
+                ] = answer_text
+                st.session_state["add_chat_edit_field"] = None
+                st.session_state["add_chat_edit_version"] += 1
+                st.rerun()
+        if cancelled:
+            st.session_state["add_chat_edit_field"] = None
+            st.rerun()
+
+    else:
+        draft_event = st.session_state["add_chat_draft"]
+        with st.chat_message("assistant"):
+            st.write("我整理好了，請確認以下內容；確認後才會加入期限清單。")
+            st.markdown(
+                f"- **課程：** {draft_event['course_name']}\n"
+                f"- **事項：** {draft_event['title']}\n"
+                f"- **類別：** {draft_event['category']}\n"
+                f"- **期限：** {draft_event['due_date']} {draft_event['due_time']}\n"
+                f"- **摘要：** {draft_event['summary']}\n"
+                f"- **公告原文：** "
+                f"{draft_event['source_text'] or '未提供'}"
             )
+        field_labels = [CHAT_FIELD_LABELS[field] for field, _, _ in CHAT_QUESTIONS]
+        selected_label = st.selectbox(
+            "選擇要修改的題目",
+            field_labels,
+            key="add_chat_edit_selector",
+        )
+        selected_field = next(
+            field
+            for field, label in CHAT_FIELD_LABELS.items()
+            if label == selected_label
+        )
+        buttons = st.columns(4)
+        if buttons[0].button("修改所選題目", key="add_chat_edit"):
+            st.session_state["add_chat_edit_field"] = selected_field
+            st.session_state["add_chat_edit_version"] += 1
+            st.rerun()
+        if buttons[1].button("確認加入", key="add_chat_confirm"):
+            errors = validate_event(draft_event, datetime.now())
+            if errors:
+                for error in errors:
+                    st.error(error)
+            else:
+                due_datetime = parse_due_datetime(draft_event)
+                duplicate_found = find_duplicate_event(
+                    events,
+                    draft_event["course_name"],
+                    draft_event["title"],
+                    due_datetime,
+                )
+                if duplicate_found:
+                    message = "可能已有相同事項，已新增；請確認清單中是否重複。"
+                else:
+                    message = "課業事項已新增。"
+                save_and_refresh(
+                    add_event(events, draft_event),
+                    message,
+                    warning=duplicate_found,
+                    reset_chat=True,
+                )
+        if buttons[2].button("重新填寫", key="add_chat_restart"):
+            reset_add_chat()
+            st.rerun()
+        if buttons[3].button("取消", key="add_chat_cancel"):
+            reset_add_chat()
+            st.rerun()
 
     st.divider()
     st.subheader("24 小時內到期")

@@ -97,7 +97,6 @@ def validate_event(event, now, deadline_changed=True):
         "category": "類別",
         "due_date": "到期日期",
         "due_time": "到期時間",
-        "summary": "公告重點摘要",
     }
     for field, label in required_fields.items():
         if not isinstance(event.get(field), str) or not event[field].strip():
@@ -313,11 +312,13 @@ def export_ics(events):
         start = parse_due_datetime(event)
         end = start + timedelta(minutes=30)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        description = (
-            f"課程：{event['course_name']}\n"
-            f"類別：{event['category']}\n"
-            f"摘要：{event['summary']}"
-        )
+        description_lines = [
+            f"課程：{event['course_name']}",
+            f"類別：{event['category']}",
+        ]
+        if event["summary"].strip():
+            description_lines.append(f"摘要：{event['summary']}")
+        description = "\n".join(description_lines)
         lines.extend(
             [
                 "BEGIN:VEVENT",
@@ -368,7 +369,8 @@ def render_event_card(event, now):
         f"{event['category']}｜{status}"
     ):
         st.write(f"**到期時間：** {event['due_date']} {event['due_time']}")
-        st.write(f"**公告重點：** {event['summary']}")
+        if event["summary"].strip():
+            st.write(f"**公告重點：** {event['summary']}")
         if event["source_text"]:
             st.text_area(
                 "公告原文",
@@ -408,7 +410,7 @@ def render_event_card(event, now):
                 key=f"edit_time_{event['id']}_{form_version}",
             )
             edit_summary = st.text_area(
-                "公告重點摘要",
+                "公告重點摘要（選填）",
                 value=event["summary"],
                 key=f"edit_summary_{event['id']}_{form_version}",
             )
@@ -486,53 +488,6 @@ def main():
         st.error(f"無法讀取期限資料：{error}")
         st.stop()
 
-    st.subheader("新增課業事項")
-    with st.form("add_event_form", clear_on_submit=True):
-        course_name = st.text_input("課程名稱")
-        title = st.text_input("事項名稱")
-        category = st.selectbox("類別", CATEGORIES)
-        due_date = st.date_input("到期日期", value=date.today() + timedelta(days=1))
-        due_time = st.time_input(
-            "到期時間",
-            value=time(23, 59),
-            step=60,
-        )
-        summary = st.text_area("公告重點摘要")
-        source_text = st.text_area("公告原文（選填）")
-        add_submitted = st.form_submit_button("核對並新增")
-
-    if add_submitted:
-        new_event = {
-            "course_name": course_name.strip(),
-            "title": title.strip(),
-            "category": category,
-            "due_date": due_date.strftime("%Y-%m-%d"),
-            "due_time": due_time.strftime("%H:%M"),
-            "summary": summary.strip(),
-            "source_text": source_text.strip(),
-        }
-        errors = validate_event(new_event, datetime.now())
-        if errors:
-            for error in errors:
-                st.error(error)
-        else:
-            new_due_datetime = parse_due_datetime(new_event)
-            duplicate_found = find_duplicate_event(
-                events,
-                new_event["course_name"],
-                new_event["title"],
-                new_due_datetime,
-            )
-            if duplicate_found:
-                message = "可能已有相同事項，已新增；請確認清單中是否重複。"
-            else:
-                message = "課業事項已新增。"
-            save_and_refresh(
-                add_event(events, new_event),
-                message,
-                warning=duplicate_found,
-            )
-
     st.divider()
     st.subheader("24 小時內到期")
     urgent_events = []
@@ -544,10 +499,13 @@ def main():
     if urgent_events:
         for event in urgent_events:
             countdown, _ = get_countdown(event["due_date"], event["due_time"], now)
-            st.warning(
+            urgent_message = (
                 f"**{event['course_name']}｜{event['title']}**　"
                 f"{event['due_date']} {event['due_time']}（{countdown}）"
             )
+            if event["summary"].strip():
+                urgent_message += f"\n\n公告重點：{event['summary']}"
+            st.warning(urgent_message)
     else:
         st.info("目前沒有 24 小時內到期的事項。")
 
@@ -583,6 +541,53 @@ def main():
                 save_and_refresh(updated_events, "提醒已標記為已讀。")
     else:
         st.info("目前沒有待處理提醒。")
+
+    st.subheader("新增課業事項")
+    with st.form("add_event_form", clear_on_submit=True):
+        course_name = st.text_input("課程名稱")
+        title = st.text_input("事項名稱")
+        category = st.selectbox("類別", CATEGORIES)
+        due_date = st.date_input("到期日期", value=date.today() + timedelta(days=1))
+        due_time = st.time_input(
+            "到期時間",
+            value=time(23, 59),
+            step=60,
+        )
+        summary = st.text_area("公告重點摘要（選填）")
+        source_text = st.text_area("公告原文（選填）")
+        add_submitted = st.form_submit_button("核對並新增")
+
+    if add_submitted:
+        new_event = {
+            "course_name": course_name.strip(),
+            "title": title.strip(),
+            "category": category,
+            "due_date": due_date.strftime("%Y-%m-%d"),
+            "due_time": due_time.strftime("%H:%M"),
+            "summary": summary.strip(),
+            "source_text": source_text.strip(),
+        }
+        errors = validate_event(new_event, datetime.now())
+        if errors:
+            for error in errors:
+                st.error(error)
+        else:
+            new_due_datetime = parse_due_datetime(new_event)
+            duplicate_found = find_duplicate_event(
+                events,
+                new_event["course_name"],
+                new_event["title"],
+                new_due_datetime,
+            )
+            if duplicate_found:
+                message = "可能已有相同事項，已新增；請確認清單中是否重複。"
+            else:
+                message = "課業事項已新增。"
+            save_and_refresh(
+                add_event(events, new_event),
+                message,
+                warning=duplicate_found,
+            )
 
     st.subheader("已讀提醒")
     read_reminders = get_read_reminders(

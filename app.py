@@ -450,6 +450,7 @@ def save_and_refresh(
         st.session_state["ai_draft_version"] = (
             st.session_state.get("ai_draft_version", 0) + 1
         )
+        st.session_state["clear_ai_announcement_inputs"] = True
     st.session_state["flash_message"] = message
     st.session_state["flash_type"] = "warning" if warning else "success"
     st.rerun()
@@ -991,6 +992,10 @@ def main():
         st.caption("下載後仍需在手機或日曆 App 中確認匯入；網頁關閉後的提醒由日曆 App 負責。")
     else:
         st.info("新增課業事項後即可匯出 .ics。")
+
+    if st.session_state.pop("clear_ai_announcement_inputs", False):
+        st.session_state["ai_course_hint"] = ""
+        st.session_state["ai_announcement_text"] = ""
 
     with st.expander("AI 公告整理"):
         st.caption(

@@ -15,6 +15,9 @@ REMINDER_LABELS = {
 TAIPEI_TIMEZONE = timezone(timedelta(hours=8))
 
 
+# 功能：合併事項的到期日期與時間並解析為 datetime。
+# 輸入：包含 due_date、due_time 的事項字典。
+# 回傳：解析後的到期 datetime；格式錯誤時由 strptime 拋出 ValueError。
 def parse_due_datetime(event):
     return datetime.strptime(
         event["due_date"] + " " + event["due_time"],
@@ -22,6 +25,9 @@ def parse_due_datetime(event):
     )
 
 
+# 功能：檢查從 JSON 載入的單筆事項是否符合資料格式。
+# 輸入：事項資料 event 與從 1 開始的資料序號 index。
+# 回傳：無；資料不合法時拋出附有欄位資訊的 ValueError。
 def validate_saved_event(event, index):
     required_string_fields = [
         "course_name",
@@ -52,21 +58,30 @@ def validate_saved_event(event, index):
         raise ValueError(f"第 {index} 筆資料的日期或時間格式錯誤。") from error
 
 
+# 功能：將事項清單寫入 JSON，成功後以暫存檔取代正式檔案。
+# 輸入：事項清單 events 與目標檔案路徑 path。
+# 回傳：無；寫入失敗時拋出 OSError。
 def save_events(events, path=DATA_FILE):
     temporary_path = path + ".tmp"
     try:
         with open(temporary_path, "w", encoding="utf-8") as file:
             json.dump(events, file, ensure_ascii=False, indent=2)
+        # 完整寫入暫存檔後才取代原檔，避免寫入中斷留下半份 JSON。
         os.replace(temporary_path, path)
     except (OSError, TypeError) as error:
         raise OSError(f"無法儲存期限資料：{error}") from error
 
 
+# 功能：載入並驗證 JSON 事項資料；新檔案會初始化為空清單。
+# 輸入：JSON 檔案路徑 path。
+# 回傳：通過格式驗證的事項清單；既有檔案損壞時拋出錯誤且不覆寫原檔。
 def load_events(path=DATA_FILE):
+    # 只有檔案不存在時才建立空清單；不能把既有壞檔當成空資料。
     if not os.path.exists(path):
         save_events([], path)
         return []
 
+    # 解析或結構驗證失敗時明確回報，保留原始資料供修復。
     try:
         with open(path, "r", encoding="utf-8") as file:
             events = json.load(file)
@@ -82,6 +97,9 @@ def load_events(path=DATA_FILE):
     return events
 
 
+# 功能：依現有事項 ID 計算下一個可用的整數 ID。
+# 輸入：事項清單 events。
+# 回傳：大於現有所有 ID 的下一個整數；清單為空時回傳 1。
 def get_next_id(events):
     largest_id = 0
     for event in events:
@@ -90,6 +108,9 @@ def get_next_id(events):
     return largest_id + 1
 
 
+# 功能：驗證新增或編輯中的事項欄位與到期時間。
+# 輸入：事項字典 event、目前時間 now，以及期限是否有變更 deadline_changed。
+# 回傳：錯誤訊息清單；摘要可留空，其他必要欄位及期限依規則檢查。
 def validate_event(event, now, deadline_changed=True):
     errors = []
     required_fields = {
@@ -113,11 +134,15 @@ def validate_event(event, now, deadline_changed=True):
         if "到期日期或時間格式不正確。" not in errors:
             errors.append("到期日期或時間格式不正確。")
 
+    # 編輯非期限欄位時允許保留已過期事項；新增或更改期限才阻止過去時間。
     if deadline_changed and due_datetime is not None and due_datetime < now:
         errors.append("到期時間不可早於目前時間。")
     return errors
 
 
+# 功能：建立新事項並配置唯一 ID 與初始未讀提醒狀態。
+# 輸入：既有事項清單 events 與新事項字典 new_event。
+# 回傳：加入新事項後的新清單，不修改傳入的清單。
 def add_event(events, new_event):
     updated_events = [dict(event) for event in events]
     saved_event = dict(new_event)
@@ -127,6 +152,9 @@ def add_event(events, new_event):
     return updated_events
 
 
+# 功能：以指定欄位更新單筆事項，並保留其提醒已讀狀態。
+# 輸入：事項清單 events、目標 ID event_id 與更新欄位 updates。
+# 回傳：更新後的新清單；找不到目標時拋出 ValueError。
 def update_event(events, event_id, updates):
     updated_events = []
     found = False
@@ -143,10 +171,16 @@ def update_event(events, event_id, updates):
     return updated_events
 
 
+# 功能：從事項清單移除指定 ID 的事項。
+# 輸入：事項清單 events 與要刪除的 ID event_id。
+# 回傳：不含指定事項的新清單。
 def delete_event(events, event_id):
     return [dict(event) for event in events if event["id"] != event_id]
 
 
+# 功能：判斷是否已有相同課程、名稱及到期時間的事項。
+# 輸入：事項清單 events、課程名稱 course_name、事項名稱 title、到期時間 due_datetime。
+# 回傳：找到完全符合的事項時為 True，否則為 False。
 def find_duplicate_event(events, course_name, title, due_datetime):
     for event in events:
         if (
@@ -158,6 +192,9 @@ def find_duplicate_event(events, course_name, title, due_datetime):
     return False
 
 
+# 功能：取得系統目前時間或測試模式指定的時間。
+# 輸入：測試模式旗標 use_test_time，以及測試日期 test_date、時間 test_time。
+# 回傳：供倒數與提醒使用的 datetime；測試值無效時拋出 ValueError。
 def get_current_time(use_test_time=False, test_date=None, test_time=None):
     if use_test_time:
         if not isinstance(test_date, date) or not isinstance(test_time, time):
@@ -166,11 +203,15 @@ def get_current_time(use_test_time=False, test_date=None, test_time=None):
     return datetime.now()
 
 
+# 功能：計算事項距離到期的倒數文字及過期狀態。
+# 輸入：到期日期 due_date、到期時間 due_time 與目前時間 now。
+# 回傳：(倒數或「已過期」文字, 是否已過期)。
 def get_countdown(due_date, due_time, now):
     due_datetime = parse_due_datetime(
         {"due_date": due_date, "due_time": due_time}
     )
     remaining_seconds = int((due_datetime - now).total_seconds())
+    # 到期當下即視為已過期，不顯示負數倒數。
     if remaining_seconds <= 0:
         return "已過期", True
 
@@ -180,12 +221,16 @@ def get_countdown(due_date, due_time, now):
     return f"剩 {days} 天 {hours} 小時 {minutes} 分", False
 
 
+# 功能：找出目前已觸發、尚未讀取且未被解除的提醒。
+# 輸入：事項清單 events、目前時間 now，以及測試模式中已解除的提醒鍵。
+# 回傳：包含事項、提醒代碼與顯示文字的待處理提醒清單。
 def get_pending_reminders(events, now, dismissed_reminders=None):
     if dismissed_reminders is None:
         dismissed_reminders = []
     pending = []
     for event in events:
         due_datetime = parse_due_datetime(event)
+        # 到期後只保留事項本身，不再列入待處理提醒。
         if now >= due_datetime:
             continue
 
@@ -199,6 +244,7 @@ def get_pending_reminders(events, now, dismissed_reminders=None):
         }
         for code, reminder_time in reminder_times.items():
             reminder_key = f"{event['id']}:{code}"
+            # 提醒時間已到、尚未在正式資料讀取，且未在測試模式解除時才顯示。
             if (
                 now >= reminder_time
                 and code not in event["read_reminders"]
@@ -216,16 +262,21 @@ def get_pending_reminders(events, now, dismissed_reminders=None):
     return pending
 
 
+# 功能：整理尚未到期事項中已讀的提醒。
+# 輸入：事項清單 events、目前時間 now、測試模式解除鍵及 test_mode 旗標。
+# 回傳：包含事項、提醒資訊與解除鍵的已讀提醒清單。
 def get_read_reminders(events, now, dismissed_reminders=None, test_mode=False):
     if dismissed_reminders is None:
         dismissed_reminders = []
     read_reminders = []
     for event in events:
+        # 到期後的提醒不再顯示在已讀提醒區。
         if now >= parse_due_datetime(event):
             continue
         for code, label in REMINDER_LABELS.items():
             reminder_key = f"{event['id']}:{code}"
             if test_mode:
+                # 測試模式只讀取 session 的解除狀態，不使用正式 JSON 狀態。
                 is_read = reminder_key in dismissed_reminders
             else:
                 is_read = code in event["read_reminders"]
@@ -243,6 +294,9 @@ def get_read_reminders(events, now, dismissed_reminders=None, test_mode=False):
     return read_reminders
 
 
+# 功能：將指定提醒標記為已讀。
+# 輸入：事項清單 events、事項 ID event_id、提醒代碼 reminder_code 與測試模式旗標。
+# 回傳：更新後的新清單；測試模式不修改正式資料中的已讀狀態。
 def mark_reminder_read(events, event_id, reminder_code, test_mode=False):
     if reminder_code not in REMINDER_LABELS:
         raise ValueError("無效的提醒代碼。")
@@ -261,6 +315,9 @@ def mark_reminder_read(events, event_id, reminder_code, test_mode=False):
     return updated_events
 
 
+# 功能：將指定提醒從已讀狀態改回未讀。
+# 輸入：事項清單 events、事項 ID event_id 與提醒代碼 reminder_code。
+# 回傳：更新後的新清單；提醒代碼或事項不存在時拋出 ValueError。
 def mark_reminder_unread(events, event_id, reminder_code):
     if reminder_code not in REMINDER_LABELS:
         raise ValueError("無效的提醒代碼。")
@@ -279,6 +336,9 @@ def mark_reminder_unread(events, event_id, reminder_code):
     return updated_events
 
 
+# 功能：依課程與類別篩選事項，並按到期時間由近到遠排序。
+# 輸入：事項清單 events、課程篩選 course_name 與類別篩選 category。
+# 回傳：符合條件且已排序的事項副本清單。
 def filter_events(events, course_name="全部", category="全部"):
     filtered_events = []
     for event in events:
@@ -291,6 +351,9 @@ def filter_events(events, course_name="全部", category="全部"):
     return filtered_events
 
 
+# 功能：跳脫 iCalendar 文字欄位中的反斜線、換行、逗號與分號。
+# 輸入：原始文字 value。
+# 回傳：符合 iCalendar 文字跳脫規則的字串。
 def escape_ics_text(value):
     return (
         value.replace("\\", "\\\\")
@@ -302,6 +365,9 @@ def escape_ics_text(value):
     )
 
 
+# 功能：將 timedelta 格式化為 iCalendar 使用的期間字串。
+# 輸入：可正可負的時間差 duration。
+# 回傳：例如 -PT6H 或 -P1DT15H59M 的期間字串。
 def format_ics_duration(duration):
     total_seconds = int(duration.total_seconds())
     sign = "-" if total_seconds < 0 else ""
@@ -324,6 +390,9 @@ def format_ics_duration(duration):
     return f"{sign}P{date_part}{time_part}"
 
 
+# 功能：將事項清單轉成含三種顯示提醒的 iCalendar 文字。
+# 輸入：事項清單 events。
+# 回傳：完整 VCALENDAR 字串；事件時間按台灣 UTC+08:00 轉成 UTC 匯出。
 def export_ics(events):
     lines = [
         "BEGIN:VCALENDAR",
@@ -333,11 +402,13 @@ def export_ics(events):
     ]
     for event in events:
         due_datetime = parse_due_datetime(event)
+        # 資料中的日期時間視為台灣時間，轉成 UTC 以避免匯入端時區不同而偏移。
         start = due_datetime.replace(
             tzinfo=TAIPEI_TIMEZONE
         ).astimezone(timezone.utc)
         end = start + timedelta(minutes=30)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        # 前一天 08:00 是固定台灣鐘點，需按每筆到期時刻計算相對 TRIGGER。
         reminder_times = [
             datetime.combine(
                 due_datetime.date() - timedelta(days=1),
@@ -384,6 +455,9 @@ def export_ics(events):
     return "\r\n".join(lines) + "\r\n"
 
 
+# 功能：顯示並清除 session 中暫存的一次性成功或警告訊息。
+# 輸入：無；讀取 Streamlit session state。
+# 回傳：無；直接更新頁面。
 def show_flash_message():
     message = st.session_state.pop("flash_message", None)
     if message:
@@ -394,17 +468,26 @@ def show_flash_message():
             st.success(message)
 
 
-def save_and_refresh(events, message, warning=False):
+# 功能：儲存事項、暫存操作結果訊息，並在成功後重新執行頁面。
+# 輸入：事項清單 events、訊息 message、警告旗標 warning，以及成功後要清除的 session state 鍵。
+# 回傳：無；儲存失敗時顯示錯誤且不回報成功。
+def save_and_refresh(events, message, warning=False, clear_session_keys=()):
     try:
         save_events(events)
     except OSError as error:
+        # 儲存失敗即停止後續成功提示與重新整理。
         st.error(str(error))
         return
+    for key in clear_session_keys:
+        st.session_state.pop(key, None)
     st.session_state["flash_message"] = message
     st.session_state["flash_type"] = "warning" if warning else "success"
     st.rerun()
 
 
+# 功能：顯示單筆事項資訊、編輯表單及刪除操作。
+# 輸入：事項字典 event 與目前時間 now。
+# 回傳：無；直接繪製介面並處理使用者操作。
 def render_event_card(event, now):
     countdown, is_expired = get_countdown(
         event["due_date"],
@@ -511,6 +594,9 @@ def render_event_card(event, now):
             )
 
 
+# 功能：初始化並繪製整個課程期限儀表板，整合新增、提醒、清單與匯出流程。
+# 輸入：無；讀取 Streamlit 控制項、session state 與 JSON 資料。
+# 回傳：無；資料載入錯誤時顯示訊息並停止頁面執行。
 def main():
     st.set_page_config(page_title="課程公告期限儀表板", page_icon="📚", layout="wide")
     st.title("📚 課程公告期限儀表板")
@@ -533,6 +619,7 @@ def main():
     try:
         events = load_events()
     except (OSError, ValueError) as error:
+        # 資料無法讀取時不以空清單繼續，避免使用者誤以為資料已清空。
         st.error(f"無法讀取期限資料：{error}")
         st.stop()
 
@@ -592,6 +679,7 @@ def main():
 
     st.subheader("新增課業事項")
     with st.form("add_event_form", clear_on_submit=True):
+        source_text = st.text_area("貼上課程公告（選填）")
         course_name = st.text_input("課程名稱")
         title = st.text_input("事項名稱")
         category = st.selectbox("類別", CATEGORIES)
@@ -602,7 +690,6 @@ def main():
             step=60,
         )
         summary = st.text_area("公告重點摘要（選填）")
-        source_text = st.text_area("公告原文（選填）")
         add_submitted = st.form_submit_button("核對並新增")
 
     if add_submitted:
@@ -628,14 +715,38 @@ def main():
                 new_due_datetime,
             )
             if duplicate_found:
-                message = "可能已有相同事項，已新增；請確認清單中是否重複。"
+                st.session_state["pending_duplicate_event"] = new_event
+                st.session_state["confirm_duplicate_add"] = False
             else:
-                message = "課業事項已新增。"
-            save_and_refresh(
-                add_event(events, new_event),
-                message,
-                warning=duplicate_found,
-            )
+                st.session_state.pop("pending_duplicate_event", None)
+                st.session_state.pop("confirm_duplicate_add", None)
+                save_and_refresh(
+                    add_event(events, new_event),
+                    "課業事項已新增。",
+                )
+
+    pending_duplicate_event = st.session_state.get("pending_duplicate_event")
+    if pending_duplicate_event is not None:
+        st.warning(
+            "可能已有相同事項："
+            f"{pending_duplicate_event['course_name']}｜"
+            f"{pending_duplicate_event['title']}｜"
+            f"{pending_duplicate_event['due_date']} "
+            f"{pending_duplicate_event['due_time']}。目前尚未儲存。"
+        )
+        st.checkbox("仍要新增", key="confirm_duplicate_add")
+        if st.button("再次新增", key="confirm_duplicate_add_button"):
+            if st.session_state["confirm_duplicate_add"]:
+                save_and_refresh(
+                    add_event(events, pending_duplicate_event),
+                    "已確認並新增可能重複的課業事項。",
+                    clear_session_keys=(
+                        "pending_duplicate_event",
+                        "confirm_duplicate_add",
+                    ),
+                )
+            else:
+                st.warning("請先勾選「仍要新增」再確認。")
 
     st.subheader("已讀提醒")
     read_reminders = get_read_reminders(

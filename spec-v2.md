@@ -277,10 +277,13 @@ AI 草稿必須包含以下欄位：
 
 - `UID`
 - `SUMMARY`
-- `DTSTART`
-- `DTEND`
+- `DTSTART` 與 `DTEND`：事項日期與時間以台灣時間（UTC+08:00）輸入，匯出時轉成 UTC。
 - `DESCRIPTION`
 - `CATEGORIES`
+- 三個 `ACTION:DISPLAY` 的 `VALARM`，`DESCRIPTION` 使用事項名稱：
+  - 到期日前一天 08:00（台灣時間）；以實際提醒時間與到期時間的差值產生相對 `TRIGGER`，不能一律使用 `-P1D`。
+  - 到期前 6 小時（`TRIGGER:-PT6H`）。
+  - 到期前 1 小時（`TRIGGER:-PT1H`）。
 
 使用者下載後，仍需依 Google Calendar、Apple 行事曆或其他 App 的操作流程確認匯入。匯入後，網頁關閉時的提醒由使用者的日曆 App 負責；實際提醒支援程度依 App 而定。
 

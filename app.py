@@ -12,6 +12,7 @@ REMINDER_LABELS = {
     "six_hours_before": "到期前 6 小時",
     "one_hour_before": "到期前 1 小時",
 }
+TAIPEI_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def parse_due_datetime(event):
@@ -301,6 +302,28 @@ def escape_ics_text(value):
     )
 
 
+def format_ics_duration(duration):
+    total_seconds = int(duration.total_seconds())
+    sign = "-" if total_seconds < 0 else ""
+    total_seconds = abs(total_seconds)
+    days, total_seconds = divmod(total_seconds, 86400)
+    hours, total_seconds = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(total_seconds, 60)
+
+    date_part = f"{days}D" if days else ""
+    time_parts = []
+    if hours:
+        time_parts.append(f"{hours}H")
+    if minutes:
+        time_parts.append(f"{minutes}M")
+    if seconds:
+        time_parts.append(f"{seconds}S")
+    time_part = f"T{''.join(time_parts)}" if time_parts else ""
+    if not date_part and not time_part:
+        return "PT0S"
+    return f"{sign}P{date_part}{time_part}"
+
+
 def export_ics(events):
     lines = [
         "BEGIN:VCALENDAR",
@@ -309,9 +332,24 @@ def export_ics(events):
         "CALSCALE:GREGORIAN",
     ]
     for event in events:
-        start = parse_due_datetime(event)
+        due_datetime = parse_due_datetime(event)
+        start = due_datetime.replace(
+            tzinfo=TAIPEI_TIMEZONE
+        ).astimezone(timezone.utc)
         end = start + timedelta(minutes=30)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        reminder_times = [
+            datetime.combine(
+                due_datetime.date() - timedelta(days=1),
+                time(8, 0),
+            ),
+            due_datetime - timedelta(hours=6),
+            due_datetime - timedelta(hours=1),
+        ]
+        triggers = [
+            format_ics_duration(reminder_time - due_datetime)
+            for reminder_time in reminder_times
+        ]
         description_lines = [
             f"課程：{event['course_name']}",
             f"類別：{event['category']}",
@@ -324,14 +362,24 @@ def export_ics(events):
                 "BEGIN:VEVENT",
                 f"UID:deadline-{event['id']}@course-deadline-dashboard.local",
                 f"DTSTAMP:{stamp}",
-                f"DTSTART:{start.strftime('%Y%m%dT%H%M%S')}",
-                f"DTEND:{end.strftime('%Y%m%dT%H%M%S')}",
+                f"DTSTART:{start.strftime('%Y%m%dT%H%M%SZ')}",
+                f"DTEND:{end.strftime('%Y%m%dT%H%M%SZ')}",
                 f"SUMMARY:{escape_ics_text(event['title'])}",
                 f"DESCRIPTION:{escape_ics_text(description)}",
                 f"CATEGORIES:{escape_ics_text(event['category'])}",
-                "END:VEVENT",
             ]
         )
+        for trigger in triggers:
+            lines.extend(
+                [
+                    "BEGIN:VALARM",
+                    "ACTION:DISPLAY",
+                    f"DESCRIPTION:{escape_ics_text(event['title'])}",
+                    f"TRIGGER:{trigger}",
+                    "END:VALARM",
+                ]
+            )
+        lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
 

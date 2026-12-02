@@ -44,10 +44,19 @@ with patch.object(app, "load_events", return_value=[]):
         page = AppTest.from_string(source).run()
 
         self.assertEqual(
-            ["AI 公告整理", "手動逐題新增（不使用 AI）"],
+            [
+                "AI 公告整理",
+                "手動逐題新增（不使用 AI）",
+                "月曆",
+                "尚未到期",
+                "無期限／期限未完整事項",
+                "已過期事項",
+            ],
             [expander.label for expander in page.expander],
         )
-        self.assertFalse(page.expander[1].proto.expanded)
+        self.assertTrue(
+            all(not expander.proto.expanded for expander in page.expander)
+        )
         self.assertEqual([], page.exception)
 
     def test_manual_expander_stays_open_during_active_entry(self):

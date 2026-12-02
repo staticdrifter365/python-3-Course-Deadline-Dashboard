@@ -510,6 +510,47 @@ def set_bulk_delete_selection(event_ids, selected):
         st.session_state[f"bulk_delete_{event_id}"] = selected
 
 
+def request_bulk_delete(event_ids):
+    version = st.session_state.get("bulk_delete_confirmation_version", 0) + 1
+    st.session_state["bulk_delete_confirmation_version"] = version
+    st.session_state["pending_bulk_delete"] = {
+        "event_ids": list(event_ids),
+        "version": version,
+    }
+
+
+def render_section_bulk_delete_controls(events, section):
+    event_ids = [event["id"] for event in events]
+    selected_event_ids = [
+        event_id
+        for event_id in event_ids
+        if st.session_state.get(f"bulk_delete_{event_id}", False)
+    ]
+    controls = st.columns([1, 1, 2])
+    deletion_pending = st.session_state.get("pending_bulk_delete") is not None
+    controls[0].button(
+        "全選本區事項",
+        key=f"bulk_delete_select_{section}",
+        on_click=set_bulk_delete_selection,
+        args=(event_ids, True),
+        disabled=not event_ids or deletion_pending,
+    )
+    controls[1].button(
+        "清除本區選取",
+        key=f"bulk_delete_clear_{section}",
+        on_click=set_bulk_delete_selection,
+        args=(event_ids, False),
+        disabled=not selected_event_ids or deletion_pending,
+    )
+    controls[2].button(
+        f"刪除本區所選（{len(selected_event_ids)}）",
+        key=f"bulk_delete_start_{section}",
+        on_click=request_bulk_delete,
+        args=(selected_event_ids,),
+        disabled=not selected_event_ids or deletion_pending,
+    )
+
+
 def find_duplicate_event(events, course_name, title, due_datetime):
     for event in events:
         if (
@@ -1273,32 +1314,36 @@ def render_deadline_calendar(events):
     if selected_events:
         st.markdown("#### 已選事項詳細內容")
         for event in selected_events:
-            st.markdown(
-                f"##### {event['course_name']}｜{event['title']}"
-            )
-            st.write(f"**類別：** {event['category']}")
-            partial_deadline = format_partial_deadline(event)
-            if has_deadline(event):
-                st.write(
-                    f"**到期時間：** {event['due_date']} {event['due_time']}"
-                )
-            elif partial_deadline:
-                st.write(f"**已填期限資訊（不會提醒）：** {partial_deadline}")
-            else:
-                st.write("**期限：** 無期限（不會收到到期提醒）")
+            with st.expander(
+                f"{event['course_name']}｜{event['title']}",
+                expanded=True,
+                key=f"calendar_event_details_{event['id']}",
+            ):
+                st.write(f"**類別：** {event['category']}")
+                partial_deadline = format_partial_deadline(event)
+                if has_deadline(event):
+                    st.write(
+                        f"**到期時間：** {event['due_date']} {event['due_time']}"
+                    )
+                elif partial_deadline:
+                    st.write(
+                        f"**已填期限資訊（不會提醒）：** {partial_deadline}"
+                    )
+                else:
+                    st.write("**期限：** 無期限（不會收到到期提醒）")
 
-            summary = event.get("summary", "")
-            if isinstance(summary, str) and summary.strip():
-                st.write(f"**公告重點：** {summary}")
-            source_text = event.get("source_text", "")
-            if isinstance(source_text, str) and source_text.strip():
-                st.text_area(
-                    "公告原文",
-                    value=source_text,
-                    key=f"calendar_source_{event['id']}",
-                    height=100,
-                    disabled=True,
-                )
+                summary = event.get("summary", "")
+                if isinstance(summary, str) and summary.strip():
+                    st.write(f"**公告重點：** {summary}")
+                source_text = event.get("source_text", "")
+                if isinstance(source_text, str) and source_text.strip():
+                    st.text_area(
+                        "公告原文",
+                        value=source_text,
+                        key=f"calendar_source_{event['id']}",
+                        height=100,
+                        disabled=True,
+                    )
 
     if unscheduled_events:
         st.caption(
@@ -2081,8 +2126,8 @@ def main():
         ["全部"] + CATEGORIES,
     )
     visible_events = filter_events(events, selected_course, selected_category)
-    st.subheader("月曆")
-    render_deadline_calendar(visible_events)
+    with st.expander("月曆", expanded=False):
+        render_deadline_calendar(visible_events)
     st.divider()
 
     all_event_ids = [event["id"] for event in events]
@@ -2113,9 +2158,11 @@ def main():
             or st.session_state.get("pending_bulk_delete") is not None
         ),
     )
-    start_bulk_delete = selection_controls[2].button(
+    selection_controls[2].button(
         f"刪除所選事項（{len(selected_event_ids)}）",
         key="bulk_delete_start",
+        on_click=request_bulk_delete,
+        args=(selected_event_ids,),
         disabled=not selected_event_ids
         or st.session_state.get("pending_bulk_delete") is not None,
     )
@@ -2123,14 +2170,6 @@ def main():
         f"目前已選取 {len(selected_event_ids)} 筆；全選只會勾選目前篩選結果，"
         "切換篩選後已選項目仍會保留。"
     )
-    if start_bulk_delete:
-        version = st.session_state.get("bulk_delete_confirmation_version", 0) + 1
-        st.session_state["bulk_delete_confirmation_version"] = version
-        st.session_state["pending_bulk_delete"] = {
-            "event_ids": selected_event_ids,
-            "version": version,
-        }
-
     pending_bulk_delete = st.session_state.get("pending_bulk_delete")
     if pending_bulk_delete:
         pending_events = [
@@ -2210,23 +2249,32 @@ def main():
         else:
             upcoming_events.append(event)
 
-    st.markdown("#### 尚未到期")
-    if not upcoming_events:
-        st.info("目前沒有符合條件的未到期事項。")
-    for event in upcoming_events:
-        render_event_card(event, now, events)
+    with st.expander("尚未到期", expanded=False):
+        if not upcoming_events:
+            st.info("目前沒有符合條件的未到期事項。")
+        else:
+            render_section_bulk_delete_controls(
+                upcoming_events,
+                "upcoming",
+            )
+            for event in upcoming_events:
+                render_event_card(event, now, events)
 
-    st.markdown("#### 無期限／期限未完整事項")
-    if not undated_events:
-        st.info("目前沒有無期限或期限未完整事項。")
-    for event in undated_events:
-        render_event_card(event, now, events)
+    with st.expander("無期限／期限未完整事項", expanded=False):
+        if not undated_events:
+            st.info("目前沒有無期限或期限未完整事項。")
+        else:
+            render_section_bulk_delete_controls(undated_events, "undated")
+            for event in undated_events:
+                render_event_card(event, now, events)
 
-    st.subheader("已過期事項")
-    if not expired_events:
-        st.info("目前沒有符合篩選條件的過期事項。")
-    for event in expired_events:
-        render_event_card(event, now, events)
+    with st.expander("已過期事項", expanded=False):
+        if not expired_events:
+            st.info("目前沒有符合篩選條件的過期事項。")
+        else:
+            render_section_bulk_delete_controls(expired_events, "expired")
+            for event in expired_events:
+                render_event_card(event, now, events)
 
     st.divider()
     st.subheader("匯出日曆")

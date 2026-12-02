@@ -1,7 +1,6 @@
 import unittest
 from datetime import date
 
-import app
 from streamlit.testing.v1 import AppTest
 
 
@@ -122,13 +121,14 @@ class DeadlineCalendarTests(unittest.TestCase):
         page.button(key="calendar_event_1").click().run()
 
         self.assertEqual([1], page.session_state["calendar_selected_event_ids"])
-        self.assertTrue(
-            any(
-                "影像模擬與處理｜期末專題分組表單與初步題目繳交"
-                in str(item.value)
-                for item in page.markdown
-            )
-        )
+        first_event_details = [
+            item
+            for item in page.expander
+            if item.label
+            == "影像模擬與處理｜期末專題分組表單與初步題目繳交"
+        ]
+        self.assertEqual(1, len(first_event_details))
+        self.assertTrue(first_event_details[0].proto.expanded)
         self.assertTrue(
             any("公告重點" in str(item.value) for item in page.markdown)
         )
@@ -137,7 +137,7 @@ class DeadlineCalendarTests(unittest.TestCase):
         page.button(key="calendar_event_2").click().run()
         self.assertEqual([1, 2], page.session_state["calendar_selected_event_ids"])
         self.assertTrue(
-            any("數學課｜第二筆事項" in str(item.value) for item in page.markdown)
+            any(item.label == "數學課｜第二筆事項" for item in page.expander)
         )
 
         page.button(key="calendar_event_1").click().run()
@@ -145,9 +145,9 @@ class DeadlineCalendarTests(unittest.TestCase):
         self.assertEqual([2], page.session_state["calendar_selected_event_ids"])
         self.assertFalse(
             any(
-                "影像模擬與處理｜期末專題分組表單與初步題目繳交"
-                in str(item.value)
-                for item in page.markdown
+                item.label
+                == "影像模擬與處理｜期末專題分組表單與初步題目繳交"
+                for item in page.expander
             )
         )
         page.button(key="calendar_event_2").click().run()

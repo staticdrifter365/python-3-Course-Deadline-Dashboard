@@ -2,14 +2,18 @@ import unittest
 from streamlit.testing.v1 import AppTest
 
 
-def make_event(event_id):
+def make_event(
+    event_id,
+    due_date="2026-12-20",
+    due_time="23:59",
+):
     return {
         "id": event_id,
         "course_name": "Python",
         "title": f"事項 {event_id}",
         "category": "作業",
-        "due_date": "2026-12-20",
-        "due_time": "23:59",
+        "due_date": due_date,
+        "due_time": due_time,
         "due_date_partial": "",
         "due_time_partial": "",
         "summary": "",
@@ -85,6 +89,54 @@ class BulkDeleteTests(unittest.TestCase):
 
         self.assertEqual([3], page.session_state["saved_event_ids"])
         self.assertNotIn("pending_bulk_delete", page.session_state)
+        self.assertEqual([], page.exception)
+
+    def test_section_delete_controls_only_change_that_sections_selection(self):
+        events = [
+            make_event(1),
+            make_event(2, due_date="", due_time=""),
+            make_event(3, due_date="2026-11-20"),
+        ]
+        page = create_bulk_delete_app(events).run()
+
+        page.checkbox(key="bulk_delete_2").check().run()
+        page.button(key="bulk_delete_select_upcoming").click().run()
+
+        self.assertTrue(page.session_state["bulk_delete_1"])
+        self.assertTrue(page.session_state["bulk_delete_2"])
+        self.assertFalse(page.session_state["bulk_delete_3"])
+
+        page.button(key="bulk_delete_clear_upcoming").click().run()
+
+        self.assertFalse(page.session_state["bulk_delete_1"])
+        self.assertTrue(page.session_state["bulk_delete_2"])
+        self.assertFalse(page.session_state["bulk_delete_3"])
+
+        page.button(key="bulk_delete_clear_undated").click().run()
+        self.assertFalse(page.session_state["bulk_delete_2"])
+        page.button(key="bulk_delete_select_undated").click().run()
+        self.assertTrue(page.session_state["bulk_delete_2"])
+        self.assertFalse(page.session_state["bulk_delete_1"])
+        self.assertFalse(page.session_state["bulk_delete_3"])
+
+        page.button(key="bulk_delete_clear_undated").click().run()
+        page.button(key="bulk_delete_select_expired").click().run()
+        self.assertTrue(page.session_state["bulk_delete_3"])
+        self.assertFalse(page.session_state["bulk_delete_1"])
+        self.assertFalse(page.session_state["bulk_delete_2"])
+        page.button(key="bulk_delete_clear_expired").click().run()
+
+        page.button(key="bulk_delete_select_upcoming").click().run()
+        page.button(key="bulk_delete_start_upcoming").click().run()
+
+        self.assertEqual(
+            [1],
+            page.session_state["pending_bulk_delete"]["event_ids"],
+        )
+        page.checkbox(key="confirm_bulk_delete_1").check()
+        page.button(key="bulk_delete_confirm_submit_1").click().run()
+
+        self.assertEqual([2, 3], page.session_state["saved_event_ids"])
         self.assertEqual([], page.exception)
 
 

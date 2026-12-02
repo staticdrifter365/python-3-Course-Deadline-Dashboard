@@ -1,0 +1,92 @@
+import unittest
+from streamlit.testing.v1 import AppTest
+
+
+def make_event(event_id):
+    return {
+        "id": event_id,
+        "course_name": "Python",
+        "title": f"事項 {event_id}",
+        "category": "作業",
+        "due_date": "2026-12-20",
+        "due_time": "23:59",
+        "due_date_partial": "",
+        "due_time_partial": "",
+        "summary": "",
+        "source_text": "",
+        "read_reminders": [],
+    }
+
+
+def create_bulk_delete_app(events):
+    source = """
+import streamlit as st
+from unittest.mock import patch
+import app
+
+events = EVENTS
+
+def capture_deleted_events(updated_events, message, **kwargs):
+    st.session_state["saved_event_ids"] = [
+        event["id"] for event in updated_events
+    ]
+
+with patch.object(app, "load_events", return_value=events), patch.object(
+    app, "save_and_refresh", side_effect=capture_deleted_events
+):
+    app.main()
+"""
+    return AppTest.from_string(
+        source.replace("EVENTS", repr(events))
+    )
+
+
+class BulkDeleteTests(unittest.TestCase):
+    def test_select_all_and_clear_selection(self):
+        page = create_bulk_delete_app(
+            [make_event(1), make_event(2), make_event(3)]
+        ).run()
+
+        page.button(key="bulk_delete_select_visible").click().run()
+        self.assertTrue(
+            all(
+                page.session_state[f"bulk_delete_{event_id}"]
+                for event_id in (1, 2, 3)
+            )
+        )
+
+        page.button(key="bulk_delete_clear_selection").click().run()
+        self.assertFalse(
+            any(
+                page.session_state[f"bulk_delete_{event_id}"]
+                for event_id in (1, 2, 3)
+            )
+        )
+        self.assertEqual([], page.exception)
+
+    def test_selected_events_require_confirmation_before_deletion(self):
+        page = create_bulk_delete_app(
+            [make_event(1), make_event(2), make_event(3)]
+        ).run()
+
+        page.checkbox(key="bulk_delete_1").check().run()
+        page.checkbox(key="bulk_delete_2").check().run()
+        page.button(key="bulk_delete_start").click().run()
+
+        self.assertEqual(
+            [1, 2],
+            page.session_state["pending_bulk_delete"]["event_ids"],
+        )
+        page.button(key="bulk_delete_confirm_submit_1").click().run()
+        self.assertNotIn("saved_event_ids", page.session_state)
+
+        page.checkbox(key="confirm_bulk_delete_1").check()
+        page.button(key="bulk_delete_confirm_submit_1").click().run()
+
+        self.assertEqual([3], page.session_state["saved_event_ids"])
+        self.assertNotIn("pending_bulk_delete", page.session_state)
+        self.assertEqual([], page.exception)
+
+
+if __name__ == "__main__":
+    unittest.main()

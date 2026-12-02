@@ -3,14 +3,18 @@ import tempfile
 import unittest
 from datetime import datetime
 
+from streamlit.testing.v1 import AppTest
+
 from app import (
+    delete_events,
     export_ics,
     filter_events,
+    find_duplicate_event,
     get_countdown,
     get_pending_reminders,
     get_read_reminders,
-    load_events,
     has_deadline,
+    load_events,
     parse_due_datetime,
     prepare_deadline_event,
     save_events,
@@ -129,6 +133,82 @@ class OptionalDeadlineTests(unittest.TestCase):
         self.assertEqual("05:00", prepared["due_time"])
         self.assertIsNone(confirmation)
 
+    def test_clearing_selected_date_preserves_partial_date_text(self):
+        source = """
+import streamlit as st
+from app import clear_date_selection
+
+with st.form("date_form"):
+    st.date_input("Date", value=None, key="selected_date")
+    st.text_input("Partial date", value="30號", key="partial_date")
+    st.form_submit_button(
+        "Clear date",
+        on_click=clear_date_selection,
+        args=("selected_date",),
+    )
+    st.form_submit_button("Save")
+"""
+        app = AppTest.from_string(source)
+        app.session_state["selected_date"] = datetime(2026, 12, 30).date()
+        app.run()
+
+        app.button[0].click().run()
+
+        self.assertIsNone(app.date_input[0].value)
+        self.assertEqual("30號", app.text_input[0].value)
+        self.assertEqual([], app.exception)
+
+    def test_blank_summary_is_valid_and_omitted_from_ics_description(self):
+        event = make_event(
+            due_date="2026-12-20",
+            due_time="23:59",
+        )
+        event["summary"] = ""
+
+        self.assertEqual([], validate_event(event, datetime(2026, 1, 1)))
+        calendar = export_ics([event])
+
+        self.assertIn("SUMMARY:期末專題", calendar)
+        self.assertNotIn("摘要：", calendar)
+
+    def test_summary_must_be_text_even_when_it_is_optional(self):
+        event = make_event()
+        event["summary"] = None
+
+        self.assertIn(
+            "公告重點摘要格式不正確。",
+            validate_event(event, datetime(2026, 1, 1)),
+        )
+
+    def test_ics_exports_taiwan_time_as_utc_with_three_alarms(self):
+        event = make_event(
+            due_date="2026-12-20",
+            due_time="23:59",
+        )
+
+        calendar = export_ics([event])
+
+        self.assertIn("DTSTART:20261220T155900Z", calendar)
+        self.assertIn("DTEND:20261220T162900Z", calendar)
+        self.assertEqual(3, calendar.count("BEGIN:VALARM"))
+        self.assertIn("TRIGGER:-P1DT15H59M", calendar)
+        self.assertIn("TRIGGER:-PT6H", calendar)
+        self.assertIn("TRIGGER:-PT1H", calendar)
+
+    def test_duplicate_detection_matches_course_title_and_deadline(self):
+        existing = make_event(
+            due_date="2026-12-20",
+            due_time="23:59",
+        )
+        deadline = parse_due_datetime(existing)
+
+        self.assertTrue(
+            find_duplicate_event([existing], "Python", "期末專題", deadline)
+        )
+        self.assertFalse(
+            find_duplicate_event([existing], "資料結構", "期末專題", deadline)
+        )
+
     def test_blank_deadline_round_trips_through_json_storage(self):
         event = make_event()
         with tempfile.TemporaryDirectory() as directory:
@@ -182,6 +262,18 @@ class OptionalDeadlineTests(unittest.TestCase):
         self.assertEqual([], updated_events[0]["read_reminders"])
         self.assertEqual("", updated_events[0]["due_date"])
         self.assertEqual("", updated_events[0]["due_time"])
+
+    def test_bulk_delete_removes_only_selected_events(self):
+        events = [
+            make_event(event_id=1),
+            make_event(event_id=2),
+            make_event(event_id=3),
+        ]
+
+        updated_events = delete_events(events, {1, 3})
+
+        self.assertEqual([2], [event["id"] for event in updated_events])
+        self.assertEqual([1, 2, 3], [event["id"] for event in events])
 
 
 if __name__ == "__main__":

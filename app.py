@@ -1,3 +1,4 @@
+import calendar
 import json
 import os
 from datetime import date, datetime, time, timedelta, timezone
@@ -14,6 +15,7 @@ REMINDER_LABELS = {
     "six_hours_before": "到期前 6 小時",
     "one_hour_before": "到期前 1 小時",
 }
+TAIWAN_TIMEZONE = timezone(timedelta(hours=8))
 CHAT_QUESTIONS = [
     ("course_name", "先告訴我這是哪一門課。", "text"),
     ("title", "這項作業、考試或報告叫什麼名稱？", "text"),
@@ -88,6 +90,50 @@ def parse_complete_date(value):
     return parsed_date if parsed_date.isoformat() == value else None
 
 
+def get_calendar_date(event):
+    for field in ("due_date", "due_date_partial"):
+        value = event.get(field, "")
+        if isinstance(value, str):
+            parsed_date = parse_complete_date(value)
+            if parsed_date is not None:
+                return parsed_date
+    return None
+
+
+def shift_calendar_month(month_offset):
+    current_month = st.session_state["calendar_month"]
+    month_index = current_month.year * 12 + current_month.month - 1 + month_offset
+    year, month_index = divmod(month_index, 12)
+    month = month_index + 1
+    st.session_state["calendar_month"] = date(year, month, 1)
+    st.session_state["calendar_year_selector"] = year
+    st.session_state["calendar_month_selector"] = month
+
+
+def update_calendar_month_from_selectors():
+    year = st.session_state["calendar_year_selector"]
+    month = st.session_state["calendar_month_selector"]
+    st.session_state["calendar_month"] = date(year, month, 1)
+
+
+def toggle_calendar_date(date_value):
+    selected_dates = set(st.session_state["calendar_selected_dates"])
+    if date_value in selected_dates:
+        selected_dates.remove(date_value)
+    else:
+        selected_dates.add(date_value)
+    st.session_state["calendar_selected_dates"] = sorted(selected_dates)
+
+
+def toggle_calendar_event(event_id):
+    selected_event_ids = list(st.session_state["calendar_selected_event_ids"])
+    if event_id in selected_event_ids:
+        selected_event_ids.remove(event_id)
+    else:
+        selected_event_ids.append(event_id)
+    st.session_state["calendar_selected_event_ids"] = selected_event_ids
+
+
 def parse_complete_time(value):
     parts = value.split(":")
     if (
@@ -103,6 +149,10 @@ def parse_complete_time(value):
     except ValueError:
         return None
     return parsed_time
+
+
+def clear_date_selection(widget_key):
+    st.session_state[widget_key] = None
 
 
 def prepare_deadline_event(event):
@@ -258,11 +308,12 @@ def validate_event(event, now, deadline_changed=True):
         "course_name": "課程名稱",
         "title": "事項名稱",
         "category": "類別",
-        "summary": "公告重點摘要",
     }
     for field, label in required_fields.items():
         if not isinstance(event.get(field), str) or not event[field].strip():
             errors.append(f"{label}為必填欄位。")
+    if not isinstance(event.get("summary"), str):
+        errors.append("公告重點摘要格式不正確。")
 
     if event.get("category") not in CATEGORIES:
         errors.append("請選擇有效的事項類別。")
@@ -304,6 +355,14 @@ def extract_announcement_draft(announcement_text, course_name):
     if not api_key:
         raise ValueError("找不到 GEMINI_API_KEY，請檢查 .streamlit/secrets.toml。")
 
+    required_fields = [
+        "course_name",
+        "title",
+        "category",
+        "due_date",
+        "due_time",
+    ]
+    draft_fields = required_fields + ["summary"]
     event_schema = {
         "type": "object",
         "properties": {
@@ -314,14 +373,7 @@ def extract_announcement_draft(announcement_text, course_name):
             "due_time": {"type": "string"},
             "summary": {"type": "string"},
         },
-        "required": [
-            "course_name",
-            "title",
-            "category",
-            "due_date",
-            "due_time",
-            "summary",
-        ],
+        "required": required_fields,
     }
     response_schema = {
         "type": "object",
@@ -344,7 +396,8 @@ def extract_announcement_draft(announcement_text, course_name):
         "不可自行補猜年份、月份或分鐘；完全未提供才留空。"
         "若公告寫課堂時間但沒有具體時間，due_time 留空。"
         "類別只能是作業、考試、報告或其他；無法判斷時留空。"
-        "每筆摘要依該事項實際相關規定決定要點數，以繁體中文短條列呈現，"
+        "每筆摘要依該事項實際相關規定決定要點數，以繁體中文短條列呈現；"
+        "若沒有足以整理的摘要資訊，summary 可留空。"
         "不套用固定要點數；保留日期、繳交內容、格式、檔名、平台及注意事項，"
         "不要把其他事項的內容混入，也不要遺漏重要規定。"
         "如沒有任何可辨識的課務事項，events 回傳空陣列。"
@@ -376,7 +429,6 @@ def extract_announcement_draft(announcement_text, course_name):
     if not draft["events"]:
         raise ValueError("公告中沒有辨識到課務事項，請改用手動輸入。")
 
-    required_fields = event_schema["required"]
     event_drafts = []
     for index, event in enumerate(draft["events"], start=1):
         if not isinstance(event, dict) or any(
@@ -385,14 +437,18 @@ def extract_announcement_draft(announcement_text, course_name):
             raise ValueError(
                 f"Gemini 第 {index} 筆草稿欄位格式不完整，請重試或改用手動輸入。"
             )
+        if "summary" in event and not isinstance(event["summary"], str):
+            raise ValueError(
+                f"Gemini 第 {index} 筆草稿摘要格式不正確，請重試或改用手動輸入。"
+            )
         if event["category"] not in CATEGORIES and event["category"] != "":
             raise ValueError(
                 f"Gemini 第 {index} 筆草稿類別無效，請重試或改用手動輸入。"
             )
 
         event_draft = {
-            field: event[field].strip()
-            for field in required_fields
+            field: event.get(field, "").strip()
+            for field in draft_fields
         }
         if course_name.strip():
             event_draft["course_name"] = course_name.strip()
@@ -410,31 +466,6 @@ def add_event(events, new_event):
     saved_event["read_reminders"] = []
     updated_events.append(saved_event)
     return updated_events
-
-
-def get_ai_followup_questions(event):
-    followup_questions = []
-    for question in CHAT_QUESTIONS:
-        field = question[0]
-        if field == "source_text":
-            continue
-
-        value = event.get(field, "")
-        deadline_field = field in ("due_date", "due_time")
-        needs_followup = not isinstance(value, str) or (
-            not value.strip() and not deadline_field
-        )
-        if not needs_followup and deadline_field and value.strip():
-            parsed_value = (
-                parse_complete_date(value)
-                if field == "due_date"
-                else parse_complete_time(value)
-            )
-            needs_followup = parsed_value is None
-
-        if needs_followup:
-            followup_questions.append(question)
-    return followup_questions
 
 
 def update_event(events, event_id, updates):
@@ -465,8 +496,18 @@ def update_event(events, event_id, updates):
     return updated_events
 
 
+def delete_events(events, event_ids):
+    event_ids = set(event_ids)
+    return [dict(event) for event in events if event["id"] not in event_ids]
+
+
 def delete_event(events, event_id):
-    return [dict(event) for event in events if event["id"] != event_id]
+    return delete_events(events, {event_id})
+
+
+def set_bulk_delete_selection(event_ids, selected):
+    for event_id in event_ids:
+        st.session_state[f"bulk_delete_{event_id}"] = selected
 
 
 def find_duplicate_event(events, course_name, title, due_datetime):
@@ -627,6 +668,28 @@ def escape_ics_text(value):
     )
 
 
+def format_ics_duration(duration):
+    total_seconds = int(abs(duration.total_seconds()))
+    days, remaining_seconds = divmod(total_seconds, 86400)
+    hours, remaining_seconds = divmod(remaining_seconds, 3600)
+    minutes, seconds = divmod(remaining_seconds, 60)
+
+    formatted = "P"
+    if days:
+        formatted += f"{days}D"
+    if hours or minutes or seconds or not days:
+        formatted += "T"
+        if hours:
+            formatted += f"{hours}H"
+        if minutes:
+            formatted += f"{minutes}M"
+        if seconds or not (hours or minutes):
+            formatted += f"{seconds}S"
+    if duration.total_seconds() < 0:
+        return f"-{formatted}"
+    return formatted
+
+
 def export_ics(events):
     lines = [
         "BEGIN:VCALENDAR",
@@ -640,24 +703,51 @@ def export_ics(events):
             continue
         end = start + timedelta(minutes=30)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        description = (
-            f"課程：{event['course_name']}\n"
-            f"類別：{event['category']}\n"
-            f"摘要：{event['summary']}"
-        )
+        description_lines = [
+            f"課程：{event['course_name']}",
+            f"類別：{event['category']}",
+        ]
+        if event["summary"].strip():
+            description_lines.append(f"摘要：{event['summary']}")
+        description = "\n".join(description_lines)
+        local_start = start.replace(tzinfo=TAIWAN_TIMEZONE)
+        local_end = end.replace(tzinfo=TAIWAN_TIMEZONE)
+        reminder_times = {
+            "day_before_8am": datetime.combine(
+                start.date() - timedelta(days=1),
+                time(8, 0),
+            ),
+            "six_hours_before": start - timedelta(hours=6),
+            "one_hour_before": start - timedelta(hours=1),
+        }
         lines.extend(
             [
                 "BEGIN:VEVENT",
                 f"UID:deadline-{event['id']}@course-deadline-dashboard.local",
                 f"DTSTAMP:{stamp}",
-                f"DTSTART:{start.strftime('%Y%m%dT%H%M%S')}",
-                f"DTEND:{end.strftime('%Y%m%dT%H%M%S')}",
+                f"DTSTART:{local_start.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+                f"DTEND:{local_end.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
                 f"SUMMARY:{escape_ics_text(event['title'])}",
                 f"DESCRIPTION:{escape_ics_text(description)}",
                 f"CATEGORIES:{escape_ics_text(event['category'])}",
-                "END:VEVENT",
             ]
         )
+        for code, reminder_time in reminder_times.items():
+            lines.extend(
+                [
+                    "BEGIN:VALARM",
+                    f"TRIGGER:{format_ics_duration(reminder_time - start)}",
+                    "ACTION:DISPLAY",
+                    (
+                        "DESCRIPTION:"
+                        + escape_ics_text(
+                            f"{REMINDER_LABELS[code]}提醒：{event['title']}"
+                        )
+                    ),
+                    "END:VALARM",
+                ]
+            )
+        lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
 
@@ -711,8 +801,9 @@ def request_save_confirmation(
     reset_chat=False,
     ai_drafts_after_save=None,
     edit_form_version=None,
+    duplicate_confirmation_required=False,
 ):
-    if not confirmation_messages:
+    if not confirmation_messages and not duplicate_confirmation_required:
         save_and_refresh(
             events,
             message,
@@ -723,10 +814,19 @@ def request_save_confirmation(
         )
         return
 
+    confirmation_version = st.session_state.get(
+        "pending_save_confirmation_version",
+        0,
+    ) + 1
+    st.session_state["pending_save_confirmation_version"] = confirmation_version
     st.session_state["pending_deadline_save"] = {
         "events": events,
         "message": message,
         "warning": warning,
+        "duplicate_confirmation_required": duplicate_confirmation_required,
+        "duplicate_confirmation_key": (
+            f"duplicate_save_confirmation_{confirmation_version}"
+        ),
         "reset_chat": reset_chat,
         "ai_drafts_after_save": ai_drafts_after_save,
         "edit_form_version": edit_form_version,
@@ -734,25 +834,59 @@ def request_save_confirmation(
     }
 
 
-def render_deadline_save_confirmation():
+def render_pending_save_confirmation(location="page"):
     pending = st.session_state.get("pending_deadline_save")
     if not pending:
         return
 
-    st.warning(
-        "請確認以下期限設定：\n\n"
-        + "\n".join(f"- {message}" for message in pending["confirmation_messages"])
-    )
-    st.info(
-        "返回修改不會儲存。只有完整日期與時間，或僅填日期後預設至隔天 00:00，"
-        "會啟用倒數與提醒；只保留不完整期限文字的事項不會啟用提醒。"
-    )
-    buttons = st.columns(2)
-    if buttons[0].button("返回修改", key="cancel_undated_save"):
+    if pending["ai_drafts_after_save"] is not None:
+        confirmation_location = "ai_drafts"
+    elif pending["reset_chat"]:
+        confirmation_location = "manual_add"
+    else:
+        confirmation_location = "page"
+    if location != confirmation_location:
+        return
+
+    if pending["confirmation_messages"]:
+        st.warning(
+            "請確認以下期限設定：\n\n"
+            + "\n".join(
+                f"- {message}" for message in pending["confirmation_messages"]
+            )
+        )
+        st.info(
+            "返回修改不會儲存。只有完整日期與時間，或僅填日期後預設至隔天 00:00，"
+            "會啟用倒數與提醒；只保留不完整期限文字的事項不會啟用提醒。"
+        )
+    if pending["duplicate_confirmation_required"]:
+        st.warning("可能已有相同事項；確認前請先核對期限清單。")
+
+    with st.form("pending_save_confirmation_form"):
+        duplicate_confirmed = False
+        if pending["duplicate_confirmation_required"]:
+            duplicate_confirmed = st.checkbox(
+                "我已核對，仍要新增這些可能重複的事項",
+                key=pending["duplicate_confirmation_key"],
+            )
+        buttons = st.columns(2)
+        cancel_save = buttons[0].form_submit_button("返回修改")
+        confirm_save = buttons[1].form_submit_button(
+            "仍要依上述方式儲存"
+        )
+    if cancel_save:
         st.session_state.pop("pending_deadline_save", None)
         st.rerun()
-    if buttons[1].button("仍要依上述方式儲存", key="confirm_undated_save"):
-        message = f"{pending['message']}期限已依確認方式保存。"
+    if (
+        confirm_save
+        and pending["duplicate_confirmation_required"]
+        and not duplicate_confirmed
+    ):
+        st.error("請先勾選已核對重複事項，再次確認是否儲存。")
+    elif confirm_save:
+        message = pending["message"]
+        if pending["confirmation_messages"]:
+            message += "期限已依確認方式保存。"
         save_and_refresh(
             pending["events"],
             message,
@@ -777,6 +911,11 @@ def render_event_card(event, now, events):
         status = "期限未完整"
     else:
         status = countdown
+    st.checkbox(
+        "選取此事項以批次刪除",
+        key=f"bulk_delete_{event['id']}",
+        disabled=st.session_state.get("pending_bulk_delete") is not None,
+    )
     with st.expander(
         f"{event['course_name']}｜{event['title']}｜"
         f"{event['category']}｜{status}"
@@ -789,7 +928,8 @@ def render_event_card(event, now, events):
             )
         else:
             st.write("**期限：** 無期限（不會收到到期提醒）")
-        st.write(f"**公告重點：** {event['summary']}")
+        if event["summary"].strip():
+            st.write(f"**公告重點：** {event['summary']}")
         if event["source_text"]:
             st.text_area(
                 "公告原文",
@@ -817,6 +957,7 @@ def render_event_card(event, now, events):
                 index=CATEGORIES.index(event["category"]),
                 key=f"edit_category_{event['id']}_{form_version}",
             )
+            edit_date_key = f"edit_date_{event['id']}_{form_version}"
             edit_date = st.date_input(
                 "到期日期",
                 value=(
@@ -824,12 +965,18 @@ def render_event_card(event, now, events):
                     if event["due_date"]
                     else None
                 ),
-                key=f"edit_date_{event['id']}_{form_version}",
+                key=edit_date_key,
             )
             edit_date_partial = st.text_input(
                 "不完整日期（例如：30號）",
                 value=event.get("due_date_partial", ""),
                 key=f"edit_date_partial_{event['id']}_{form_version}",
+            )
+            st.form_submit_button(
+                "清除已選日期",
+                key=f"clear_edit_date_{event['id']}_{form_version}",
+                on_click=clear_date_selection,
+                args=(edit_date_key,),
             )
             edit_time = st.time_input(
                 "到期時間",
@@ -846,7 +993,9 @@ def render_event_card(event, now, events):
                 value=event.get("due_time_partial", ""),
                 key=f"edit_time_partial_{event['id']}_{form_version}",
             )
-            st.caption("同一欄位請使用日期／時間選擇器或不完整文字擇一填寫。")
+            st.caption(
+                "若要將已選日期改成不完整文字，請先按「清除已選日期」。"
+            )
             edit_summary = st.text_area(
                 "公告重點摘要",
                 value=event["summary"],
@@ -857,13 +1006,16 @@ def render_event_card(event, now, events):
                 value=event["source_text"],
                 key=f"edit_source_{event['id']}_{form_version}",
             )
-            edit_submitted = st.form_submit_button("儲存修改")
+            edit_submitted = st.form_submit_button(
+                "儲存修改",
+                disabled=st.session_state.get("pending_bulk_delete") is not None,
+            )
 
         if edit_submitted:
             if (edit_date and edit_date_partial.strip()) or (
                 edit_time and edit_time_partial.strip()
             ):
-                st.error("同一欄位請使用日期／時間選擇器或不完整文字擇一填寫。")
+                st.error("同一欄位請使用選單或不完整文字擇一填寫。")
             else:
                 updates = {
                     "course_name": edit_course.strip(),
@@ -937,12 +1089,17 @@ def render_event_card(event, now, events):
         delete_confirmed = st.checkbox(
             "確認刪除此事項",
             key=f"delete_confirm_{event['id']}",
+            disabled=st.session_state.get("pending_bulk_delete") is not None,
         )
         if st.button(
             "刪除此事項",
             key=f"delete_{event['id']}",
-            disabled=not delete_confirmed,
+            disabled=(
+                not delete_confirmed
+                or st.session_state.get("pending_bulk_delete") is not None
+            ),
         ):
+            st.session_state.pop(f"bulk_delete_{event['id']}", None)
             save_and_refresh(
                 delete_event(events, event["id"]),
                 "課業事項已刪除。",
@@ -951,6 +1108,7 @@ def render_event_card(event, now, events):
 
 def reset_add_chat():
     st.session_state["add_chat_step"] = 0
+    st.session_state["manual_entry_active"] = False
     st.session_state["add_chat_messages"] = []
     st.session_state["add_chat_draft"] = {}
     st.session_state["add_chat_questions"] = CHAT_QUESTIONS
@@ -978,480 +1136,211 @@ def record_add_chat_answer(field, value, answer_text):
     st.rerun()
 
 
-def main():
-    st.set_page_config(page_title="課程公告期限儀表板", page_icon="📚", layout="wide")
-    st.title("📚 課程公告期限儀表板")
-    st.caption("把課程公告整理成可確認、可追蹤的課業期限。")
-    show_flash_message()
+def render_deadline_calendar(events):
+    if "calendar_month" not in st.session_state:
+        today = date.today()
+        st.session_state["calendar_month"] = date(today.year, today.month, 1)
 
-    if st.sidebar.button("重新整理資料"):
-        st.rerun()
-
-    test_mode = st.sidebar.checkbox("使用測試時間")
-    test_date = date.today()
-    test_time = datetime.now().time().replace(second=0, microsecond=0)
-    if test_mode:
-        test_date = st.sidebar.date_input("測試日期", value=test_date)
-        test_time = st.sidebar.time_input("測試時間", value=test_time)
-    now = get_current_time(test_mode, test_date, test_time)
-    if test_mode:
-        st.sidebar.info(f"目前使用測試時間：{now:%Y-%m-%d %H:%M}")
-
-    try:
-        events = load_events()
-    except (OSError, ValueError) as error:
-        st.error(f"無法讀取期限資料：{error}")
-        st.stop()
-
-    st.subheader("新增課業事項")
-    if "add_chat_step" not in st.session_state:
-        reset_add_chat()
-    else:
-        st.session_state.setdefault("add_chat_questions", CHAT_QUESTIONS)
-        st.session_state.setdefault("add_chat_answer_message_indexes", {})
-
-    with st.expander("貼上公告，讓 AI 先整理已知資訊"):
-        st.caption(
-            "只有按下分析時，公告文字才會傳送至 Google Gemini。"
-            "AI 會填入能判斷的欄位，只追問缺少或不確定的必要資訊；"
-            "日期與時間可略過或保留不完整內容，儲存時會先確認期限處理方式。"
+    month = st.session_state["calendar_month"]
+    if "calendar_selected_dates" not in st.session_state:
+        previous_selection = st.session_state.pop("calendar_selected_date", None)
+        st.session_state["calendar_selected_dates"] = (
+            [previous_selection] if previous_selection else []
         )
-        with st.form("add_chat_ai_form"):
-            add_chat_ai_course_hint = st.text_input(
-                "課程名稱提示（可選）",
-                key="add_chat_ai_course_hint",
-            )
-            add_chat_ai_announcement = st.text_area(
-                "課程公告原文",
-                key="add_chat_ai_announcement",
-                height=140,
-            )
-            start_add_chat_ai = st.form_submit_button("AI 分析公告")
+    st.session_state.setdefault("calendar_selected_event_ids", [])
+    st.session_state.setdefault("calendar_year_selector", month.year)
+    st.session_state.setdefault("calendar_month_selector", month.month)
 
-        if start_add_chat_ai:
-            st.session_state.pop("pending_deadline_save", None)
-            if not add_chat_ai_announcement.strip():
-                st.error("請先貼上課程公告。")
-            else:
-                try:
-                    with st.spinner("正在請 Gemini 整理公告..."):
-                        ai_events = extract_announcement_draft(
-                            add_chat_ai_announcement,
-                            add_chat_ai_course_hint,
-                        )
-                except (ValueError, genai.errors.APIError) as error:
-                    st.error(f"公告整理失敗：{error}")
-                else:
-                    if len(ai_events) == 1:
-                        st.session_state["add_chat_draft"] = ai_events[0]
-                        st.session_state["add_chat_questions"] = (
-                            get_ai_followup_questions(ai_events[0])
-                        )
-                        st.session_state["add_chat_step"] = 0
-                        st.session_state["add_chat_messages"] = [
-                            {
-                                "role": "assistant",
-                                "content": (
-                                    "我先整理了公告中能確認的資訊；"
-                                    "接下來只會詢問仍缺少或不確定的必填資料。"
-                                ),
-                            }
-                        ]
-                        st.session_state["add_chat_answer_message_indexes"] = {}
-                        st.session_state["add_chat_edit_field"] = None
-                        st.session_state["add_chat_edit_version"] += 1
-                        st.rerun()
-                    else:
-                        st.session_state["ai_drafts"] = ai_events
-                        st.session_state["ai_draft_version"] = (
-                            st.session_state.get("ai_draft_version", 0) + 1
-                        )
-                        st.info(
-                            f"辨識到 {len(ai_events)} 筆事項；"
-                            "請到頁面下方的「AI 公告整理」逐筆確認。"
-                        )
-                        st.rerun()
+    events_by_date = {}
+    unscheduled_events = 0
+    for event in events:
+        event_date = get_calendar_date(event)
+        if event_date is None:
+            unscheduled_events += 1
+        else:
+            events_by_date.setdefault(event_date, []).append(event)
 
-    st.subheader("手動逐題新增（不使用 AI）")
-    st.caption(
-        "這個手動流程會依序詢問欄位；若要讓 AI 讀取整段公告並只追問缺漏，"
-        "請使用上方的公告分析功能。日期與時間可選擇完整值，或輸入不完整文字。"
+    year_options = set(range(date.today().year - 5, date.today().year + 6))
+    year_options.update(event_date.year for event_date in events_by_date)
+    year_options.add(month.year)
+
+    month_controls = st.columns([1, 1.2, 1.2, 1])
+    month_controls[0].button(
+        "‹ 上個月",
+        key="calendar_previous_month",
+        on_click=shift_calendar_month,
+        args=(-1,),
+    )
+    month_controls[1].selectbox(
+        "年",
+        options=sorted(year_options),
+        key="calendar_year_selector",
+        format_func=lambda year: f"{year} 年",
+        label_visibility="collapsed",
+        on_change=update_calendar_month_from_selectors,
+    )
+    month_controls[2].selectbox(
+        "月",
+        options=list(range(1, 13)),
+        key="calendar_month_selector",
+        format_func=lambda month_number: f"{month_number} 月",
+        label_visibility="collapsed",
+        on_change=update_calendar_month_from_selectors,
+    )
+    month_controls[3].button(
+        "下個月 ›",
+        key="calendar_next_month",
+        on_click=shift_calendar_month,
+        args=(1,),
     )
 
-    for chat_message in st.session_state["add_chat_messages"]:
-        with st.chat_message(chat_message["role"]):
-            st.write(chat_message["content"])
+    weekday_labels = ["一", "二", "三", "四", "五", "六", "日"]
+    for column, label in zip(st.columns(7), weekday_labels):
+        column.markdown(f"**{label}**")
 
-    chat_step = st.session_state["add_chat_step"]
-    chat_questions = st.session_state["add_chat_questions"]
-    if chat_step < len(chat_questions):
-        field, question, answer_type = chat_questions[chat_step]
-        with st.chat_message("assistant"):
-            st.write(question)
-            with st.form(f"add_chat_form_{chat_step}"):
-                partial_answer = ""
-                if answer_type == "text":
-                    answer = st.text_input(
-                        "你的回答",
-                        key=f"add_chat_{field}",
-                    )
-                    submitted = st.form_submit_button(
-                        "傳送",
-                        key=f"add_chat_submit_{field}",
-                    )
-                    skipped = False
-                elif answer_type == "category":
-                    answer = st.selectbox(
-                        "類別",
-                        CATEGORIES,
-                        key=f"add_chat_{field}",
-                    )
-                    submitted = st.form_submit_button(
-                        "下一題",
-                        key=f"add_chat_submit_{field}",
-                    )
-                    skipped = False
-                elif answer_type == "date":
-                    answer = st.date_input(
-                        "到期日期",
-                        value=None,
-                        key=f"add_chat_{field}",
-                    )
-                    partial_answer = st.text_input(
-                        "或輸入不完整日期（例如：30號）",
-                        key=f"add_chat_partial_{field}",
-                    )
-                    buttons = st.columns(2)
-                    submitted = buttons[0].form_submit_button(
-                        "使用這個日期",
-                        key=f"add_chat_submit_{field}",
-                    )
-                    skipped = buttons[1].form_submit_button(
-                        "略過日期",
-                        key=f"add_chat_skip_{field}",
-                    )
-                elif answer_type == "time":
-                    answer = st.time_input(
-                        "到期時間",
-                        value=None,
-                        step=60,
-                        key=f"add_chat_{field}",
-                    )
-                    partial_answer = st.text_input(
-                        "或輸入不完整時間（例如：5點）",
-                        key=f"add_chat_partial_{field}",
-                    )
-                    buttons = st.columns(2)
-                    submitted = buttons[0].form_submit_button(
-                        "使用這個時間",
-                        key=f"add_chat_submit_{field}",
-                    )
-                    skipped = buttons[1].form_submit_button(
-                        "略過時間",
-                        key=f"add_chat_skip_{field}",
-                    )
-                elif answer_type == "summary":
-                    answer = st.text_area(
-                        "你的摘要",
-                        key=f"add_chat_{field}",
-                    )
-                    submitted = st.form_submit_button(
-                        "傳送",
-                        key=f"add_chat_submit_{field}",
-                    )
-                    skipped = False
-                else:
-                    answer = st.text_area(
-                        "公告原文（可留白）",
-                        key=f"add_chat_{field}",
-                    )
-                    buttons = st.columns(2)
-                    submitted = buttons[0].form_submit_button(
-                        "傳送",
-                        key=f"add_chat_submit_{field}",
-                    )
-                    skipped = buttons[1].form_submit_button(
-                        "略過",
-                        key=f"add_chat_skip_{field}",
-                    )
+    selected_date_values = set(st.session_state["calendar_selected_dates"])
+    selected_event_ids = set(st.session_state["calendar_selected_event_ids"])
+    for week in calendar.Calendar(
+        firstweekday=calendar.MONDAY
+    ).monthdayscalendar(month.year, month.month):
+        for column, day in zip(st.columns(7), week):
+            if not day:
+                column.write("")
+                continue
 
-        if submitted or skipped:
-            if skipped:
-                answer = ""
-                answer_text = "未設定"
-            elif answer_type == "date":
-                answer_text = (
-                    partial_answer.strip()
-                    or (answer.strftime("%Y-%m-%d") if answer else "")
-                )
-            elif answer_type == "time":
-                answer_text = (
-                    partial_answer.strip()
-                    or (answer.strftime("%H:%M") if answer else "")
-                )
-            else:
-                answer_text = str(answer).strip()
-
-            if not skipped and answer_type in ("date", "time") and answer and partial_answer.strip():
-                st.error("同一欄位請使用選擇器或不完整文字擇一填寫。")
-            elif (
-                not skipped
-                and field not in ("source_text", "due_date", "due_time")
-                and not answer_text
-            ):
-                st.error("這一題需要回答後才能繼續。")
-            else:
-                record_add_chat_answer(
-                    field,
-                    "" if skipped else answer_text,
-                    answer_text,
-                )
-
-    elif st.session_state["add_chat_edit_field"] is not None:
-        draft_event = st.session_state["add_chat_draft"]
-        edit_field = st.session_state["add_chat_edit_field"]
-        question_index = next(
-            index
-            for index, question_data in enumerate(CHAT_QUESTIONS)
-            if question_data[0] == edit_field
-        )
-        _, question, answer_type = CHAT_QUESTIONS[question_index]
-        edit_version = st.session_state["add_chat_edit_version"]
-
-        with st.chat_message("assistant"):
-            st.write(f"修改「{CHAT_FIELD_LABELS[edit_field]}」")
-            st.write(question)
-            with st.form(f"edit_chat_form_{edit_field}_{edit_version}"):
-                partial_answer = ""
-                if answer_type == "text":
-                    answer = st.text_input(
-                        "你的回答",
-                        value=draft_event[edit_field],
-                        key=f"edit_chat_{edit_field}_{edit_version}",
-                    )
-                elif answer_type == "category":
-                    answer = st.selectbox(
-                        "類別",
-                        CATEGORIES,
-                        index=CATEGORIES.index(draft_event[edit_field]),
-                        key=f"edit_chat_{edit_field}_{edit_version}",
-                    )
-                elif answer_type == "date":
-                    date_value = None
-                    date_partial_value = ""
-                    if draft_event[edit_field]:
-                        try:
-                            date_value = date.fromisoformat(
-                                draft_event[edit_field]
-                            )
-                        except ValueError:
-                            date_partial_value = draft_event[edit_field]
-                            st.warning("原日期格式無效，請重新選擇或留白。")
-                    answer = st.date_input(
-                        "到期日期",
-                        value=date_value,
-                        key=f"edit_chat_{edit_field}_{edit_version}",
-                    )
-                    partial_answer = st.text_input(
-                        "或輸入不完整日期（例如：30號）",
-                        value=date_partial_value,
-                        key=f"edit_chat_partial_{edit_field}_{edit_version}",
-                    )
-                elif answer_type == "time":
-                    time_value = None
-                    time_partial_value = ""
-                    if draft_event[edit_field]:
-                        try:
-                            time_value = datetime.strptime(
-                                draft_event[edit_field],
-                                "%H:%M",
-                            ).time()
-                        except ValueError:
-                            time_partial_value = draft_event[edit_field]
-                            st.warning("原時間格式無效，請重新選擇或留白。")
-                    answer = st.time_input(
-                        "到期時間",
-                        value=time_value,
-                        step=60,
-                        key=f"edit_chat_{edit_field}_{edit_version}",
-                    )
-                    partial_answer = st.text_input(
-                        "或輸入不完整時間（例如：5點）",
-                        value=time_partial_value,
-                        key=f"edit_chat_partial_{edit_field}_{edit_version}",
-                    )
-                else:
-                    label = "你的摘要" if edit_field == "summary" else "公告原文"
-                    answer = st.text_area(
-                        label,
-                        value=draft_event[edit_field],
-                        key=f"edit_chat_{edit_field}_{edit_version}",
-                    )
-                buttons = st.columns(2)
-                submitted = buttons[0].form_submit_button(
-                    "儲存修改",
-                    key=f"edit_chat_save_{edit_field}_{edit_version}",
-                )
-                cancelled = buttons[1].form_submit_button(
-                    "返回摘要",
-                    key=f"edit_chat_cancel_{edit_field}_{edit_version}",
-                )
-
-        if submitted:
-            if answer_type == "date":
-                answer_text = (
-                    partial_answer.strip()
-                    or (answer.strftime("%Y-%m-%d") if answer else "")
-                )
-            elif answer_type == "time":
-                answer_text = (
-                    partial_answer.strip()
-                    or (answer.strftime("%H:%M") if answer else "")
-                )
-            else:
-                answer_text = str(answer).strip()
-
-            if answer_type in ("date", "time") and answer and partial_answer.strip():
-                st.error("同一欄位請使用選擇器或不完整文字擇一填寫。")
-            elif (
-                edit_field not in ("source_text", "due_date", "due_time")
-                and not answer_text
-            ):
-                st.error("這一題需要回答後才能繼續。")
-            else:
-                draft_value = answer_text
-                if edit_field in ("due_date", "due_time") and not answer_text:
-                    answer_text = "未設定"
-                if answer_type == "source" and not answer_text:
-                    answer_text = "略過"
-                draft_event[edit_field] = draft_value
-                message_index = st.session_state[
-                    "add_chat_answer_message_indexes"
-                ].get(edit_field)
-                if message_index is None:
-                    st.session_state["add_chat_messages"].extend(
-                        [
-                            {"role": "assistant", "content": question},
-                            {"role": "user", "content": answer_text},
-                        ]
-                    )
-                    st.session_state["add_chat_answer_message_indexes"][
-                        edit_field
-                    ] = len(st.session_state["add_chat_messages"]) - 1
-                else:
-                    st.session_state["add_chat_messages"][message_index][
-                        "content"
-                    ] = answer_text
-                st.session_state["add_chat_edit_field"] = None
-                st.session_state["add_chat_edit_version"] += 1
-                st.rerun()
-        if cancelled:
-            st.session_state["add_chat_edit_field"] = None
-            st.rerun()
-
-    else:
-        draft_event = st.session_state["add_chat_draft"]
-        with st.chat_message("assistant"):
-            st.write("我整理好了，請確認以下內容；確認後才會加入期限清單。")
-            st.markdown(
-                f"- **課程：** {draft_event['course_name']}\n"
-                f"- **事項：** {draft_event['title']}\n"
-                f"- **類別：** {draft_event['category']}\n"
-                f"- **期限：** {format_deadline_display(draft_event)}\n"
-                f"- **摘要：** {draft_event['summary']}\n"
-                f"- **公告原文：** "
-                f"{draft_event['source_text'] or '未提供'}"
+            current_date = date(month.year, month.month, day)
+            day_events = events_by_date.get(current_date, [])
+            label = (
+                f"{day}日({len(day_events)}項)"
+                if day_events
+                else f"{day}日"
             )
-        field_labels = [CHAT_FIELD_LABELS[field] for field, _, _ in CHAT_QUESTIONS]
-        selected_label = st.selectbox(
-            "選擇要修改的題目",
-            field_labels,
-            key="add_chat_edit_selector",
-        )
-        selected_field = next(
-            field
-            for field, label in CHAT_FIELD_LABELS.items()
-            if label == selected_label
-        )
-        buttons = st.columns(4)
-        if buttons[0].button("修改所選題目", key="add_chat_edit"):
-            st.session_state.pop("pending_deadline_save", None)
-            st.session_state["add_chat_edit_field"] = selected_field
-            st.session_state["add_chat_edit_version"] += 1
-            st.rerun()
-        if buttons[1].button("確認加入", key="add_chat_confirm"):
-            try:
-                event_to_add, confirmation_message = prepare_deadline_event(
-                    draft_event
+            column.button(
+                label,
+                key=f"calendar_day_{current_date.isoformat()}",
+                type=(
+                    "primary"
+                    if current_date.isoformat() in selected_date_values
+                    else "secondary"
+                ),
+                on_click=toggle_calendar_date,
+                args=(current_date.isoformat(),),
+            )
+            for event in day_events:
+                course_name = str(event.get("course_name", ""))[:4]
+                category = event.get("category") or "未分類"
+                column.button(
+                    f"{course_name}｜{category}",
+                    key=f"calendar_event_{event['id']}",
+                    type=(
+                        "primary"
+                        if event["id"] in selected_event_ids
+                        else "secondary"
+                    ),
+                    on_click=toggle_calendar_event,
+                    args=(event["id"],),
                 )
-            except ValueError as error:
-                st.error(str(error))
-            else:
-                errors = validate_event(event_to_add, datetime.now())
-                if errors:
-                    for error in errors:
-                        st.error(error)
-                else:
-                    due_datetime = parse_due_datetime(event_to_add)
-                    duplicate_found = find_duplicate_event(
-                        events,
-                        event_to_add["course_name"],
-                        event_to_add["title"],
-                        due_datetime,
-                    )
-                    if duplicate_found:
-                        message = "可能已有相同事項，已新增；請確認清單中是否重複。"
-                    else:
-                        message = "課業事項已新增。"
-                    confirmation_messages = (
-                        [
-                            f"{event_to_add['course_name']}｜"
-                            f"{event_to_add['title']}：{confirmation_message}"
-                        ]
-                        if confirmation_message
-                        else []
-                    )
-                    request_save_confirmation(
-                        add_event(events, event_to_add),
-                        message,
-                        confirmation_messages,
-                        warning=duplicate_found,
-                        reset_chat=True,
-                    )
-        if buttons[2].button("重新填寫", key="add_chat_restart"):
-            st.session_state.pop("pending_deadline_save", None)
-            reset_add_chat()
-            st.rerun()
-        if buttons[3].button("取消", key="add_chat_cancel"):
-            st.session_state.pop("pending_deadline_save", None)
-            reset_add_chat()
-            st.rerun()
 
-    st.divider()
+    selected_date_values = sorted(st.session_state["calendar_selected_dates"])
+    if selected_date_values:
+        for selected_date_value in selected_date_values:
+            selected_date = date.fromisoformat(selected_date_value)
+            st.markdown(f"#### {selected_date:%Y 年 %m 月 %d 日} 的事項")
+            selected_events = events_by_date.get(selected_date, [])
+            if selected_events:
+                for event in selected_events:
+                    due_time = event.get("due_time", "")
+                    partial_time = event.get("due_time_partial", "")
+                    if due_time:
+                        time_label = due_time
+                    elif partial_time:
+                        time_label = f"時間未完整（{partial_time}）"
+                    else:
+                        time_label = "時間未設定"
+                    st.markdown(
+                        f"- **{event['course_name']}｜{event['title']}**："
+                        f"{time_label}"
+                    )
+            else:
+                st.info("這一天沒有符合目前篩選條件的事項。")
+    else:
+        st.caption("點選一個或多個日期查看事項；再次點選可取消選取。")
+
+    selected_event_ids = set(st.session_state["calendar_selected_event_ids"])
+    selected_events = [
+        event for event in events if event["id"] in selected_event_ids
+    ]
+    if selected_events:
+        st.markdown("#### 已選事項詳細內容")
+        for event in selected_events:
+            st.markdown(
+                f"##### {event['course_name']}｜{event['title']}"
+            )
+            st.write(f"**類別：** {event['category']}")
+            partial_deadline = format_partial_deadline(event)
+            if has_deadline(event):
+                st.write(
+                    f"**到期時間：** {event['due_date']} {event['due_time']}"
+                )
+            elif partial_deadline:
+                st.write(f"**已填期限資訊（不會提醒）：** {partial_deadline}")
+            else:
+                st.write("**期限：** 無期限（不會收到到期提醒）")
+
+            summary = event.get("summary", "")
+            if isinstance(summary, str) and summary.strip():
+                st.write(f"**公告重點：** {summary}")
+            source_text = event.get("source_text", "")
+            if isinstance(source_text, str) and source_text.strip():
+                st.text_area(
+                    "公告原文",
+                    value=source_text,
+                    key=f"calendar_source_{event['id']}",
+                    height=100,
+                    disabled=True,
+                )
+
+    if unscheduled_events:
+        st.caption(
+            f"{unscheduled_events} 筆日期未完整或無期限的事項，"
+            "會列在下方獨立清單。"
+        )
+
+
+def render_dashboard_alerts(events, now, test_mode):
     st.subheader("24 小時內到期")
     urgent_events = []
     for event in events:
         due_datetime = parse_due_datetime(event)
-        if due_datetime is not None and now < due_datetime <= now + timedelta(hours=24):
+        if (
+            due_datetime is not None
+            and now < due_datetime <= now + timedelta(hours=24)
+        ):
             urgent_events.append(event)
     urgent_events.sort(key=event_deadline_sort_key)
     if urgent_events:
         for event in urgent_events:
             countdown, _ = get_countdown(event["due_date"], event["due_time"], now)
-            st.warning(
+            message = (
                 f"**{event['course_name']}｜{event['title']}**　"
                 f"{event['due_date']} {event['due_time']}（{countdown}）"
             )
+            if event["summary"].strip():
+                message += f"\n\n{event['summary']}"
+            st.warning(message)
     else:
         st.info("目前沒有 24 小時內到期的事項。")
 
     st.subheader("即將到期事項")
     if "test_dismissed_reminders" not in st.session_state:
         st.session_state["test_dismissed_reminders"] = []
+    dismissed_reminders = (
+        st.session_state["test_dismissed_reminders"] if test_mode else []
+    )
     pending_reminders = get_pending_reminders(
         events,
         now,
-        st.session_state["test_dismissed_reminders"] if test_mode else [],
+        dismissed_reminders,
     )
     if pending_reminders:
         for reminder in pending_reminders:
@@ -1482,7 +1371,7 @@ def main():
     read_reminders = get_read_reminders(
         events,
         now,
-        st.session_state["test_dismissed_reminders"] if test_mode else [],
+        dismissed_reminders,
         test_mode=test_mode,
     )
     if read_reminders:
@@ -1511,69 +1400,40 @@ def main():
     else:
         st.info("目前沒有未過期且已讀的提醒。")
 
+
+def main():
+    st.set_page_config(page_title="課程公告期限儀表板", page_icon="📚", layout="wide")
+    st.title("📚 課程公告期限儀表板")
+    st.caption("把課程公告整理成可確認、可追蹤的課業期限。")
+    show_flash_message()
+
+    if st.sidebar.button("重新整理資料"):
+        st.rerun()
+
+    test_mode = st.sidebar.checkbox("使用測試時間")
+    test_date = date.today()
+    test_time = datetime.now().time().replace(second=0, microsecond=0)
+    if test_mode:
+        test_date = st.sidebar.date_input("測試日期", value=test_date)
+        test_time = st.sidebar.time_input("測試時間", value=test_time)
+    now = get_current_time(test_mode, test_date, test_time)
+    if test_mode:
+        st.sidebar.info(f"目前使用測試時間：{now:%Y-%m-%d %H:%M}")
+
+    try:
+        events = load_events()
+    except (OSError, ValueError) as error:
+        st.error(f"無法讀取期限資料：{error}")
+        st.stop()
+
+    render_dashboard_alerts(events, now, test_mode)
     st.divider()
-    st.subheader("期限清單")
-    course_options = ["全部"]
-    for event in events:
-        if event["course_name"] not in course_options:
-            course_options.append(event["course_name"])
-    filter_columns = st.columns(2)
-    selected_course = filter_columns[0].selectbox("依課程篩選", course_options)
-    selected_category = filter_columns[1].selectbox(
-        "依類別篩選",
-        ["全部"] + CATEGORIES,
-    )
-    visible_events = filter_events(events, selected_course, selected_category)
-    upcoming_events = []
-    expired_events = []
-    undated_events = []
-    for event in visible_events:
-        due_datetime = parse_due_datetime(event)
-        if due_datetime is None:
-            undated_events.append(event)
-        elif due_datetime <= now:
-            expired_events.append(event)
-        else:
-            upcoming_events.append(event)
-
-    st.markdown("#### 尚未到期")
-    if not upcoming_events:
-        st.info("目前沒有符合條件的未到期事項。")
-    for event in upcoming_events:
-        render_event_card(event, now, events)
-
-    st.markdown("#### 無期限／期限未完整事項")
-    if not undated_events:
-        st.info("目前沒有無期限或期限未完整事項。")
-    for event in undated_events:
-        render_event_card(event, now, events)
-
-    st.subheader("已過期事項")
-    if not expired_events:
-        st.info("目前沒有符合篩選條件的過期事項。")
-    for event in expired_events:
-        render_event_card(event, now, events)
-
-    st.divider()
-    st.subheader("匯出日曆")
-    dated_events = [
-        event for event in events if parse_due_datetime(event) is not None
-    ]
-    if dated_events:
-        st.download_button(
-            "下載 .ics 行事曆檔案",
-            data=export_ics(events),
-            file_name="course-deadlines.ics",
-            mime="text/calendar",
-        )
-        st.caption(
-            "無期限或期限未完整事項不會匯出到日曆。下載後仍需在手機或日曆 App 中確認匯入；"
-            "網頁關閉後的提醒由日曆 App 負責。"
-        )
-    elif events:
-        st.info("目前沒有完整期限，無期限或期限未完整事項不匯出日曆。")
+    st.subheader("新增課業事項")
+    if "add_chat_step" not in st.session_state:
+        reset_add_chat()
     else:
-        st.info("新增課業事項後即可匯出 .ics。")
+        st.session_state.setdefault("add_chat_questions", CHAT_QUESTIONS)
+        st.session_state.setdefault("add_chat_answer_message_indexes", {})
 
     if st.session_state.pop("clear_ai_announcement_inputs", False):
         st.session_state["ai_course_hint"] = ""
@@ -1676,7 +1536,7 @@ def main():
                         key=f"ai_draft_due_time_{draft_version}_{index}",
                     )
                     draft_summary = st.text_area(
-                        "公告重點摘要",
+                        "公告重點摘要（可留白）",
                         value=ai_draft["summary"],
                         key=f"ai_draft_summary_{draft_version}_{index}",
                     )
@@ -1765,7 +1625,7 @@ def main():
                     if duplicate_found:
                         message = (
                             f"已新增 {len(selected_drafts)} 筆事項；"
-                            "可能有重複項目，請確認清單。"
+                            "其中可能有重複，請再次檢查清單。"
                         )
                     else:
                         message = f"已新增 {len(selected_drafts)} 筆課業事項。"
@@ -1775,7 +1635,10 @@ def main():
                         confirmation_messages,
                         warning=duplicate_found,
                         ai_drafts_after_save=remaining_drafts,
+                        duplicate_confirmation_required=duplicate_found,
                     )
+
+        render_pending_save_confirmation(location="ai_drafts")
 
         st.caption("連線測試只傳送固定文字，不會傳送課程公告或期限資料。")
         if st.button("測試 Gemini API 連線", key="gemini_connection_test"):
@@ -1798,7 +1661,595 @@ def main():
                     else:
                         st.error("Gemini API 已回應，但沒有傳回文字。")
 
-    render_deadline_save_confirmation()
+    manual_flow_active = (
+        st.session_state.get("manual_entry_active", False)
+        or st.session_state["add_chat_step"] > 0
+        or bool(st.session_state["add_chat_messages"])
+        or st.session_state["add_chat_edit_field"] is not None
+    )
+    with st.expander(
+        "手動逐題新增（不使用 AI）",
+        expanded=manual_flow_active,
+    ):
+        st.caption(
+            "這個手動流程會依序詢問欄位。日期與時間可選擇完整值或輸入不完整文字；"
+            "若已選完整日期後要改用不完整日期，請先清除已選日期。"
+        )
+
+        for chat_message in st.session_state["add_chat_messages"]:
+            with st.chat_message(chat_message["role"]):
+                st.write(chat_message["content"])
+
+        chat_step = st.session_state["add_chat_step"]
+        chat_questions = st.session_state["add_chat_questions"]
+        if chat_step < len(chat_questions):
+            field, question, answer_type = chat_questions[chat_step]
+            with st.chat_message("assistant"):
+                st.write(question)
+                with st.form(f"add_chat_form_{chat_step}"):
+                    partial_answer = ""
+                    if answer_type == "text":
+                        answer = st.text_input(
+                            "你的回答",
+                            key=f"add_chat_{field}",
+                        )
+                        submitted = st.form_submit_button(
+                            "傳送",
+                            key=f"add_chat_submit_{field}",
+                        )
+                        skipped = False
+                    elif answer_type == "category":
+                        answer = st.selectbox(
+                            "類別",
+                            CATEGORIES,
+                            key=f"add_chat_{field}",
+                        )
+                        submitted = st.form_submit_button(
+                            "下一題",
+                            key=f"add_chat_submit_{field}",
+                        )
+                        skipped = False
+                    elif answer_type == "date":
+                        date_widget_key = f"add_chat_{field}"
+                        answer = st.date_input(
+                            "到期日期",
+                            value=None,
+                            key=date_widget_key,
+                        )
+                        partial_answer = st.text_input(
+                            "或輸入不完整日期（例如：30號）",
+                            key=f"add_chat_partial_{field}",
+                        )
+                        st.form_submit_button(
+                            "清除已選日期",
+                            key=f"clear_add_chat_date_{chat_step}",
+                            on_click=clear_date_selection,
+                            args=(date_widget_key,),
+                        )
+                        buttons = st.columns(2)
+                        submitted = buttons[0].form_submit_button(
+                            "使用這個日期",
+                            key=f"add_chat_submit_{field}",
+                        )
+                        skipped = buttons[1].form_submit_button(
+                            "略過日期",
+                            key=f"add_chat_skip_{field}",
+                        )
+                    elif answer_type == "time":
+                        answer = st.time_input(
+                            "到期時間",
+                            value=None,
+                            step=60,
+                            key=f"add_chat_{field}",
+                        )
+                        partial_answer = st.text_input(
+                            "或輸入不完整時間（例如：5點）",
+                            key=f"add_chat_partial_{field}",
+                        )
+                        buttons = st.columns(2)
+                        submitted = buttons[0].form_submit_button(
+                            "使用這個時間",
+                            key=f"add_chat_submit_{field}",
+                        )
+                        skipped = buttons[1].form_submit_button(
+                            "略過時間",
+                            key=f"add_chat_skip_{field}",
+                        )
+                    elif answer_type == "summary":
+                        answer = st.text_area(
+                            "你的摘要",
+                            key=f"add_chat_{field}",
+                        )
+                        buttons = st.columns(2)
+                        submitted = buttons[0].form_submit_button(
+                            "傳送摘要",
+                            key=f"add_chat_submit_{field}",
+                        )
+                        skipped = buttons[1].form_submit_button(
+                            "略過摘要",
+                            key=f"add_chat_skip_{field}",
+                        )
+                    else:
+                        answer = st.text_area(
+                            "公告原文（可留白）",
+                            key=f"add_chat_{field}",
+                        )
+                        buttons = st.columns(2)
+                        submitted = buttons[0].form_submit_button(
+                            "傳送",
+                            key=f"add_chat_submit_{field}",
+                        )
+                        skipped = buttons[1].form_submit_button(
+                            "略過",
+                            key=f"add_chat_skip_{field}",
+                        )
+
+            if submitted or skipped:
+                st.session_state["manual_entry_active"] = True
+                if skipped:
+                    answer = ""
+                    answer_text = "未設定"
+                elif answer_type == "date":
+                    answer_text = (
+                        partial_answer.strip()
+                        or (answer.strftime("%Y-%m-%d") if answer else "")
+                    )
+                elif answer_type == "time":
+                    answer_text = (
+                        partial_answer.strip()
+                        or (answer.strftime("%H:%M") if answer else "")
+                    )
+                else:
+                    answer_text = str(answer).strip()
+
+                if (
+                    not skipped
+                    and answer_type in ("date", "time")
+                    and answer
+                    and partial_answer.strip()
+                ):
+                    st.error("同一欄位請使用選單或不完整文字擇一填寫。")
+                elif (
+                    not skipped
+                    and field
+                    not in ("source_text", "due_date", "due_time", "summary")
+                    and not answer_text
+                ):
+                    st.error("這一題需要回答後才能繼續。")
+                else:
+                    record_add_chat_answer(
+                        field,
+                        "" if skipped else answer_text,
+                        answer_text,
+                    )
+
+        elif st.session_state["add_chat_edit_field"] is not None:
+            draft_event = st.session_state["add_chat_draft"]
+            edit_field = st.session_state["add_chat_edit_field"]
+            question_index = next(
+                index
+                for index, question_data in enumerate(CHAT_QUESTIONS)
+                if question_data[0] == edit_field
+            )
+            _, question, answer_type = CHAT_QUESTIONS[question_index]
+            edit_version = st.session_state["add_chat_edit_version"]
+
+            with st.chat_message("assistant"):
+                st.write(f"修改「{CHAT_FIELD_LABELS[edit_field]}」")
+                st.write(question)
+                with st.form(f"edit_chat_form_{edit_field}_{edit_version}"):
+                    partial_answer = ""
+                    if answer_type == "text":
+                        answer = st.text_input(
+                            "你的回答",
+                            value=draft_event[edit_field],
+                            key=f"edit_chat_{edit_field}_{edit_version}",
+                        )
+                    elif answer_type == "category":
+                        answer = st.selectbox(
+                            "類別",
+                            CATEGORIES,
+                            index=CATEGORIES.index(draft_event[edit_field]),
+                            key=f"edit_chat_{edit_field}_{edit_version}",
+                        )
+                    elif answer_type == "date":
+                        date_value = None
+                        date_partial_value = ""
+                        if draft_event[edit_field]:
+                            try:
+                                date_value = date.fromisoformat(
+                                    draft_event[edit_field]
+                                )
+                            except ValueError:
+                                date_partial_value = draft_event[edit_field]
+                                st.warning("原日期格式無效，請重新選擇或留白。")
+                        date_widget_key = (
+                            f"edit_chat_{edit_field}_{edit_version}"
+                        )
+                        answer = st.date_input(
+                            "到期日期",
+                            value=date_value,
+                            key=date_widget_key,
+                        )
+                        partial_answer = st.text_input(
+                            "或輸入不完整日期（例如：30號）",
+                            value=date_partial_value,
+                            key=f"edit_chat_partial_{edit_field}_{edit_version}",
+                        )
+                        st.form_submit_button(
+                            "清除已選日期",
+                            key=f"clear_edit_chat_date_{edit_version}",
+                            on_click=clear_date_selection,
+                            args=(date_widget_key,),
+                        )
+                    elif answer_type == "time":
+                        time_value = None
+                        time_partial_value = ""
+                        if draft_event[edit_field]:
+                            try:
+                                time_value = datetime.strptime(
+                                    draft_event[edit_field],
+                                    "%H:%M",
+                                ).time()
+                            except ValueError:
+                                time_partial_value = draft_event[edit_field]
+                                st.warning("原時間格式無效，請重新選擇或留白。")
+                        answer = st.time_input(
+                            "到期時間",
+                            value=time_value,
+                            step=60,
+                            key=f"edit_chat_{edit_field}_{edit_version}",
+                        )
+                        partial_answer = st.text_input(
+                            "或輸入不完整時間（例如：5點）",
+                            value=time_partial_value,
+                            key=f"edit_chat_partial_{edit_field}_{edit_version}",
+                        )
+                    else:
+                        label = "你的摘要" if edit_field == "summary" else "公告原文"
+                        answer = st.text_area(
+                            label,
+                            value=draft_event[edit_field],
+                            key=f"edit_chat_{edit_field}_{edit_version}",
+                        )
+                    buttons = st.columns(2)
+                    submitted = buttons[0].form_submit_button(
+                        "儲存修改",
+                        key=f"edit_chat_save_{edit_field}_{edit_version}",
+                    )
+                    cancelled = buttons[1].form_submit_button(
+                        "返回摘要",
+                        key=f"edit_chat_cancel_{edit_field}_{edit_version}",
+                    )
+
+            if submitted:
+                st.session_state["manual_entry_active"] = True
+                if answer_type == "date":
+                    answer_text = (
+                        partial_answer.strip()
+                        or (answer.strftime("%Y-%m-%d") if answer else "")
+                    )
+                elif answer_type == "time":
+                    answer_text = (
+                        partial_answer.strip()
+                        or (answer.strftime("%H:%M") if answer else "")
+                    )
+                else:
+                    answer_text = str(answer).strip()
+
+                if (
+                    answer_type in ("date", "time")
+                    and answer
+                    and partial_answer.strip()
+                ):
+                    st.error("同一欄位請使用選單或不完整文字擇一填寫。")
+                elif (
+                    edit_field not in ("source_text", "due_date", "due_time")
+                    and not answer_text
+                ):
+                    st.error("這一題需要回答後才能繼續。")
+                else:
+                    draft_value = answer_text
+                    if edit_field in ("due_date", "due_time") and not answer_text:
+                        answer_text = "未設定"
+                    if answer_type == "source" and not answer_text:
+                        answer_text = "略過"
+                    draft_event[edit_field] = draft_value
+                    message_index = st.session_state[
+                        "add_chat_answer_message_indexes"
+                    ].get(edit_field)
+                    if message_index is None:
+                        st.session_state["add_chat_messages"].extend(
+                            [
+                                {"role": "assistant", "content": question},
+                                {"role": "user", "content": answer_text},
+                            ]
+                        )
+                        st.session_state["add_chat_answer_message_indexes"][
+                            edit_field
+                        ] = len(st.session_state["add_chat_messages"]) - 1
+                    else:
+                        st.session_state["add_chat_messages"][message_index][
+                            "content"
+                        ] = answer_text
+                    st.session_state["add_chat_edit_field"] = None
+                    st.session_state["add_chat_edit_version"] += 1
+                    st.rerun()
+            if cancelled:
+                st.session_state["add_chat_edit_field"] = None
+                st.rerun()
+
+        else:
+            draft_event = st.session_state["add_chat_draft"]
+            with st.chat_message("assistant"):
+                st.write("我整理好了，請確認以下內容；確認後才會加入期限清單。")
+                summary_line = (
+                    f"- **摘要：** {draft_event['summary']}\n"
+                    if draft_event["summary"].strip()
+                    else ""
+                )
+                st.markdown(
+                    f"- **課程：** {draft_event['course_name']}\n"
+                    f"- **事項：** {draft_event['title']}\n"
+                    f"- **類別：** {draft_event['category']}\n"
+                    f"- **期限：** {format_deadline_display(draft_event)}\n"
+                    f"{summary_line}"
+                    f"- **公告原文：** "
+                    f"{draft_event['source_text'] or '未提供'}"
+                )
+            field_labels = [CHAT_FIELD_LABELS[field] for field, _, _ in CHAT_QUESTIONS]
+            selected_label = st.selectbox(
+                "選擇要修改的題目",
+                field_labels,
+                key="add_chat_edit_selector",
+            )
+            selected_field = next(
+                field
+                for field, label in CHAT_FIELD_LABELS.items()
+                if label == selected_label
+            )
+            buttons = st.columns(4)
+            if buttons[0].button("修改所選題目", key="add_chat_edit"):
+                st.session_state.pop("pending_deadline_save", None)
+                st.session_state["add_chat_edit_field"] = selected_field
+                st.session_state["add_chat_edit_version"] += 1
+                st.rerun()
+            if buttons[1].button("確認加入", key="add_chat_confirm"):
+                try:
+                    event_to_add, confirmation_message = prepare_deadline_event(
+                        draft_event
+                    )
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    errors = validate_event(event_to_add, datetime.now())
+                    if errors:
+                        for error in errors:
+                            st.error(error)
+                    else:
+                        due_datetime = parse_due_datetime(event_to_add)
+                        duplicate_found = find_duplicate_event(
+                            events,
+                            event_to_add["course_name"],
+                            event_to_add["title"],
+                            due_datetime,
+                        )
+                        if duplicate_found:
+                            message = (
+                                "課業事項已新增；此事項可能與既有項目重複，"
+                                "請再次檢查清單。"
+                            )
+                        else:
+                            message = "課業事項已新增。"
+                        confirmation_messages = (
+                            [
+                                f"{event_to_add['course_name']}｜"
+                                f"{event_to_add['title']}：{confirmation_message}"
+                            ]
+                            if confirmation_message
+                            else []
+                        )
+                        request_save_confirmation(
+                            add_event(events, event_to_add),
+                            message,
+                            confirmation_messages,
+                            warning=duplicate_found,
+                            reset_chat=True,
+                            duplicate_confirmation_required=duplicate_found,
+                        )
+            if buttons[2].button("重新填寫", key="add_chat_restart"):
+                st.session_state.pop("pending_deadline_save", None)
+                reset_add_chat()
+                st.rerun()
+            if buttons[3].button("取消", key="add_chat_cancel"):
+                st.session_state.pop("pending_deadline_save", None)
+                reset_add_chat()
+                st.rerun()
+
+        render_pending_save_confirmation(location="manual_add")
+
+    st.divider()
+    st.subheader("期限清單")
+    course_options = ["全部"]
+    for event in events:
+        if event["course_name"] not in course_options:
+            course_options.append(event["course_name"])
+    filter_columns = st.columns(2)
+    selected_course = filter_columns[0].selectbox("依課程篩選", course_options)
+    selected_category = filter_columns[1].selectbox(
+        "依類別篩選",
+        ["全部"] + CATEGORIES,
+    )
+    visible_events = filter_events(events, selected_course, selected_category)
+    st.subheader("月曆")
+    render_deadline_calendar(visible_events)
+    st.divider()
+
+    all_event_ids = [event["id"] for event in events]
+    visible_event_ids = [event["id"] for event in visible_events]
+    selected_event_ids = [
+        event["id"]
+        for event in events
+        if st.session_state.get(f"bulk_delete_{event['id']}", False)
+    ]
+    selection_controls = st.columns([1, 1, 2])
+    selection_controls[0].button(
+        "全選目前篩選結果",
+        key="bulk_delete_select_visible",
+        on_click=set_bulk_delete_selection,
+        args=(visible_event_ids, True),
+        disabled=(
+            not visible_event_ids
+            or st.session_state.get("pending_bulk_delete") is not None
+        ),
+    )
+    selection_controls[1].button(
+        "清除所有選取",
+        key="bulk_delete_clear_selection",
+        on_click=set_bulk_delete_selection,
+        args=(all_event_ids, False),
+        disabled=(
+            not selected_event_ids
+            or st.session_state.get("pending_bulk_delete") is not None
+        ),
+    )
+    start_bulk_delete = selection_controls[2].button(
+        f"刪除所選事項（{len(selected_event_ids)}）",
+        key="bulk_delete_start",
+        disabled=not selected_event_ids
+        or st.session_state.get("pending_bulk_delete") is not None,
+    )
+    st.caption(
+        f"目前已選取 {len(selected_event_ids)} 筆；全選只會勾選目前篩選結果，"
+        "切換篩選後已選項目仍會保留。"
+    )
+    if start_bulk_delete:
+        version = st.session_state.get("bulk_delete_confirmation_version", 0) + 1
+        st.session_state["bulk_delete_confirmation_version"] = version
+        st.session_state["pending_bulk_delete"] = {
+            "event_ids": selected_event_ids,
+            "version": version,
+        }
+
+    pending_bulk_delete = st.session_state.get("pending_bulk_delete")
+    if pending_bulk_delete:
+        pending_events = [
+            event
+            for event in events
+            if event["id"] in pending_bulk_delete["event_ids"]
+        ]
+        if not pending_events:
+            st.warning("所選事項已不存在，請重新選取。")
+            st.session_state.pop("pending_bulk_delete", None)
+        else:
+            st.warning(
+                f"確認後將永久刪除以下 {len(pending_events)} 筆事項："
+            )
+            st.markdown(
+                "\n".join(
+                    f"- {event['course_name']}｜{event['title']}"
+                    for event in pending_events
+                )
+            )
+            with st.form(
+                f"bulk_delete_confirmation_form_"
+                f"{pending_bulk_delete['version']}"
+            ):
+                confirm_bulk_delete = st.checkbox(
+                    "我確認刪除以上事項",
+                    key=(
+                        f"confirm_bulk_delete_"
+                        f"{pending_bulk_delete['version']}"
+                    ),
+                )
+                confirmation_buttons = st.columns(2)
+                cancel_bulk_delete = confirmation_buttons[0].form_submit_button(
+                    "取消刪除",
+                    key=(
+                        f"cancel_bulk_delete_"
+                        f"{pending_bulk_delete['version']}"
+                    ),
+                )
+                confirm_bulk_delete_submit = (
+                    confirmation_buttons[1].form_submit_button(
+                        "確認刪除",
+                        key=(
+                            f"bulk_delete_confirm_submit_"
+                            f"{pending_bulk_delete['version']}"
+                        ),
+                    )
+                )
+            if cancel_bulk_delete:
+                st.session_state.pop("pending_bulk_delete", None)
+                st.rerun()
+            if confirm_bulk_delete_submit:
+                if not confirm_bulk_delete:
+                    st.error("請先勾選確認，再執行批次刪除。")
+                else:
+                    pending_ids = set(pending_bulk_delete["event_ids"])
+                    for event in events:
+                        st.session_state.pop(
+                            f"bulk_delete_{event['id']}",
+                            None,
+                        )
+                    st.session_state.pop("pending_bulk_delete", None)
+                    save_and_refresh(
+                        delete_events(events, pending_ids),
+                        f"已刪除 {len(pending_events)} 筆課業事項。",
+                    )
+
+    upcoming_events = []
+    expired_events = []
+    undated_events = []
+    for event in visible_events:
+        due_datetime = parse_due_datetime(event)
+        if due_datetime is None:
+            undated_events.append(event)
+        elif due_datetime <= now:
+            expired_events.append(event)
+        else:
+            upcoming_events.append(event)
+
+    st.markdown("#### 尚未到期")
+    if not upcoming_events:
+        st.info("目前沒有符合條件的未到期事項。")
+    for event in upcoming_events:
+        render_event_card(event, now, events)
+
+    st.markdown("#### 無期限／期限未完整事項")
+    if not undated_events:
+        st.info("目前沒有無期限或期限未完整事項。")
+    for event in undated_events:
+        render_event_card(event, now, events)
+
+    st.subheader("已過期事項")
+    if not expired_events:
+        st.info("目前沒有符合篩選條件的過期事項。")
+    for event in expired_events:
+        render_event_card(event, now, events)
+
+    st.divider()
+    st.subheader("匯出日曆")
+    dated_events = [
+        event for event in events if parse_due_datetime(event) is not None
+    ]
+    if dated_events:
+        st.download_button(
+            "下載 .ics 行事曆檔案",
+            data=export_ics(events),
+            file_name="course-deadlines.ics",
+            mime="text/calendar",
+        )
+        st.caption(
+            "無期限或期限未完整事項不會匯出到日曆。下載後仍需在手機或日曆 App 中確認匯入；"
+            "網頁關閉後的提醒由日曆 App 負責。"
+        )
+    elif events:
+        st.info("目前沒有完整期限，無期限或期限未完整事項不匯出日曆。")
+    else:
+        st.info("新增課業事項後即可匯出 .ics。")
+
+    render_pending_save_confirmation()
 
 
 if __name__ == "__main__":

@@ -17,9 +17,22 @@ class AIFollowupQuestionTests(unittest.TestCase):
         questions = get_ai_followup_questions(event)
 
         self.assertEqual(
-            ["title", "due_time"],
+            ["title"],
             [question[0] for question in questions],
         )
+
+    def test_missing_deadline_does_not_require_followup(self):
+        event = {
+            "course_name": "Python",
+            "title": "期末專題",
+            "category": "作業",
+            "due_date": "",
+            "due_time": "",
+            "summary": "上傳 PDF 報告與程式。",
+            "source_text": "Python 期末專題公告",
+        }
+
+        self.assertEqual([], get_ai_followup_questions(event))
 
     def test_complete_event_needs_no_followup(self):
         event = {

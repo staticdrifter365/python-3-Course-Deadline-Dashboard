@@ -1031,7 +1031,10 @@ def main():
         st.session_state["ai_course_hint"] = ""
         st.session_state["ai_announcement_text"] = ""
 
-    with st.expander("AI 公告整理"):
+    with st.expander(
+        "AI 公告整理",
+        expanded=bool(st.session_state.get("ai_drafts")),
+    ):
         st.caption(
             "按下「AI 整理公告」時，公告文字會傳送至 Google Gemini；"
             "請先移除不必要的個人資料。AI 只會產生草稿，不會直接儲存。"
@@ -1064,6 +1067,7 @@ def main():
                                 ai_course_hint,
                             )
                         )
+                    st.rerun()
                 except (ValueError, genai.errors.APIError) as error:
                     st.error(f"公告整理失敗：{error}")
 
@@ -1073,6 +1077,10 @@ def main():
                 f"辨識到 {len(ai_drafts)} 筆事項草稿。"
                 "請逐筆核對；日期或時間不確定時需自行補填，"
                 "並勾選要在本次儲存的事項。"
+            )
+            st.caption(
+                "日期格式範例：2026-12-30；時間格式範例：23:59。"
+                "公告未提供或不確定時先留白，確認資訊後再填寫。"
             )
             draft_version = st.session_state.get("ai_draft_version", 0)
             edited_drafts = []
@@ -1110,11 +1118,13 @@ def main():
                     draft_due_date = st.text_input(
                         "到期日期（YYYY-MM-DD）",
                         value=ai_draft["due_date"],
+                        placeholder="例如：2026-12-30",
                         key=f"ai_draft_due_date_{draft_version}_{index}",
                     )
                     draft_due_time = st.text_input(
                         "到期時間（HH:MM）",
                         value=ai_draft["due_time"],
+                        placeholder="例如：23:59",
                         key=f"ai_draft_due_time_{draft_version}_{index}",
                     )
                     draft_summary = st.text_area(

@@ -148,7 +148,7 @@ def extract_announcement_draft(announcement_text, course_name):
         "properties": {
             "course_name": {"type": "string"},
             "title": {"type": "string"},
-            "category": {"type": "string", "enum": CATEGORIES},
+            "category": {"type": "string", "enum": CATEGORIES + [""]},
             "due_date": {"type": "string"},
             "due_time": {"type": "string"},
             "summary": {"type": "string"},
@@ -181,14 +181,15 @@ def extract_announcement_draft(announcement_text, course_name):
         "日期輸出 YYYY-MM-DD，時間輸出 24 小時制 HH:MM；"
         "公告未明確提供或無法確定時，對應欄位留空，不可猜測。"
         "若公告寫課堂時間但沒有具體時間，due_time 留空。"
-        "類別只能是作業、考試、報告或其他。"
+        "類別只能是作業、考試、報告或其他；無法判斷時留空。"
         "每筆摘要依該事項實際相關規定決定要點數，以繁體中文短條列呈現，"
         "不套用固定要點數；保留日期、繳交內容、格式、檔名、平台及注意事項，"
         "不要把其他事項的內容混入，也不要遺漏重要規定。"
         "如沒有任何可辨識的課務事項，events 回傳空陣列。"
         f"\n使用者提供的課程名稱提示：{course_name.strip() or '未提供'}"
-        "；若有提供，所有事項都使用該課程名稱。若未提供，只能從公告明確辨識課名，"
-        "不要把事項名稱併入課程名稱；無法辨識時 course_name 留空。"
+        "；若有提供，所有事項都使用該課程名稱。若未提供，從公告辨識課名；"
+        "例如「Python 期末專題」中的 Python 是課程名稱、「期末專題」是事項名稱。"
+        "只有確實無法判斷時才將欄位留空，不要因缺少欄位標籤而留空。"
         f"\n公告原文：\n{announcement_text.strip()}"
     )
     with genai.Client(api_key=api_key) as client:
@@ -222,7 +223,7 @@ def extract_announcement_draft(announcement_text, course_name):
             raise ValueError(
                 f"Gemini 第 {index} 筆草稿欄位格式不完整，請重試或改用手動輸入。"
             )
-        if event["category"] not in CATEGORIES:
+        if event["category"] not in CATEGORIES and event["category"] != "":
             raise ValueError(
                 f"Gemini 第 {index} 筆草稿類別無效，請重試或改用手動輸入。"
             )
@@ -245,6 +246,29 @@ def add_event(events, new_event):
     saved_event["read_reminders"] = []
     updated_events.append(saved_event)
     return updated_events
+
+
+def get_ai_followup_questions(event):
+    followup_questions = []
+    for question in CHAT_QUESTIONS:
+        field = question[0]
+        if field == "source_text":
+            continue
+
+        value = event.get(field, "")
+        needs_followup = not isinstance(value, str) or not value.strip()
+        if not needs_followup and field in ("due_date", "due_time"):
+            date_format = "%Y-%m-%d" if field == "due_date" else "%H:%M"
+            try:
+                parsed_value = datetime.strptime(value, date_format)
+            except ValueError:
+                needs_followup = True
+            else:
+                needs_followup = parsed_value.strftime(date_format) != value
+
+        if needs_followup:
+            followup_questions.append(question)
+    return followup_questions
 
 
 def update_event(events, event_id, updates):
@@ -599,6 +623,8 @@ def reset_add_chat():
     st.session_state["add_chat_step"] = 0
     st.session_state["add_chat_messages"] = []
     st.session_state["add_chat_draft"] = {}
+    st.session_state["add_chat_questions"] = CHAT_QUESTIONS
+    st.session_state["add_chat_answer_message_indexes"] = {}
     st.session_state["add_chat_edit_field"] = None
     st.session_state["add_chat_edit_version"] = (
         st.session_state.get("add_chat_edit_version", -1) + 1
@@ -607,12 +633,15 @@ def reset_add_chat():
 
 def record_add_chat_answer(field, value, answer_text):
     step = st.session_state["add_chat_step"]
-    question = CHAT_QUESTIONS[step][1]
+    question = st.session_state["add_chat_questions"][step][1]
     st.session_state["add_chat_messages"].append(
         {"role": "assistant", "content": question}
     )
     st.session_state["add_chat_messages"].append(
         {"role": "user", "content": answer_text}
+    )
+    st.session_state["add_chat_answer_message_indexes"][field] = (
+        len(st.session_state["add_chat_messages"]) - 1
     )
     st.session_state["add_chat_draft"][field] = value
     st.session_state["add_chat_step"] = step + 1
@@ -644,17 +673,88 @@ def main():
         st.error(f"無法讀取期限資料：{error}")
         st.stop()
 
-    st.subheader("用對話新增課業事項")
+    st.subheader("新增課業事項")
     if "add_chat_step" not in st.session_state:
         reset_add_chat()
+    else:
+        st.session_state.setdefault("add_chat_questions", CHAT_QUESTIONS)
+        st.session_state.setdefault("add_chat_answer_message_indexes", {})
+
+    with st.expander("貼上公告，讓 AI 先整理已知資訊"):
+        st.caption(
+            "只有按下分析時，公告文字才會傳送至 Google Gemini。"
+            "AI 會填入能判斷的欄位，只追問缺少或不確定的必填資訊；"
+            "仍需你確認後才會儲存。"
+        )
+        with st.form("add_chat_ai_form"):
+            add_chat_ai_course_hint = st.text_input(
+                "課程名稱提示（可選）",
+                key="add_chat_ai_course_hint",
+            )
+            add_chat_ai_announcement = st.text_area(
+                "課程公告原文",
+                key="add_chat_ai_announcement",
+                height=140,
+            )
+            start_add_chat_ai = st.form_submit_button("AI 分析公告")
+
+        if start_add_chat_ai:
+            if not add_chat_ai_announcement.strip():
+                st.error("請先貼上課程公告。")
+            else:
+                try:
+                    with st.spinner("正在請 Gemini 整理公告..."):
+                        ai_events = extract_announcement_draft(
+                            add_chat_ai_announcement,
+                            add_chat_ai_course_hint,
+                        )
+                except (ValueError, genai.errors.APIError) as error:
+                    st.error(f"公告整理失敗：{error}")
+                else:
+                    if len(ai_events) == 1:
+                        st.session_state["add_chat_draft"] = ai_events[0]
+                        st.session_state["add_chat_questions"] = (
+                            get_ai_followup_questions(ai_events[0])
+                        )
+                        st.session_state["add_chat_step"] = 0
+                        st.session_state["add_chat_messages"] = [
+                            {
+                                "role": "assistant",
+                                "content": (
+                                    "我先整理了公告中能確認的資訊；"
+                                    "接下來只會詢問仍缺少或不確定的必填資料。"
+                                ),
+                            }
+                        ]
+                        st.session_state["add_chat_answer_message_indexes"] = {}
+                        st.session_state["add_chat_edit_field"] = None
+                        st.session_state["add_chat_edit_version"] += 1
+                        st.rerun()
+                    else:
+                        st.session_state["ai_drafts"] = ai_events
+                        st.session_state["ai_draft_version"] = (
+                            st.session_state.get("ai_draft_version", 0) + 1
+                        )
+                        st.info(
+                            f"辨識到 {len(ai_events)} 筆事項；"
+                            "請到頁面下方的「AI 公告整理」逐筆確認。"
+                        )
+                        st.rerun()
+
+    st.subheader("手動逐題新增（不使用 AI）")
+    st.caption(
+        "這個手動流程會依序詢問欄位；若要讓 AI 讀取整段公告並只追問缺漏，"
+        "請使用上方的公告分析功能。"
+    )
 
     for chat_message in st.session_state["add_chat_messages"]:
         with st.chat_message(chat_message["role"]):
             st.write(chat_message["content"])
 
     chat_step = st.session_state["add_chat_step"]
-    if chat_step < len(CHAT_QUESTIONS):
-        field, question, answer_type = CHAT_QUESTIONS[chat_step]
+    chat_questions = st.session_state["add_chat_questions"]
+    if chat_step < len(chat_questions):
+        field, question, answer_type = chat_questions[chat_step]
         with st.chat_message("assistant"):
             st.write(question)
             with st.form(f"add_chat_form_{chat_step}"):
@@ -827,10 +927,23 @@ def main():
                 if answer_type == "source" and not answer_text:
                     answer_text = "略過"
                 draft_event[edit_field] = draft_value
-                message_index = question_index * 2 + 1
-                st.session_state["add_chat_messages"][message_index][
-                    "content"
-                ] = answer_text
+                message_index = st.session_state[
+                    "add_chat_answer_message_indexes"
+                ].get(edit_field)
+                if message_index is None:
+                    st.session_state["add_chat_messages"].extend(
+                        [
+                            {"role": "assistant", "content": question},
+                            {"role": "user", "content": answer_text},
+                        ]
+                    )
+                    st.session_state["add_chat_answer_message_indexes"][
+                        edit_field
+                    ] = len(st.session_state["add_chat_messages"]) - 1
+                else:
+                    st.session_state["add_chat_messages"][message_index][
+                        "content"
+                    ] = answer_text
                 st.session_state["add_chat_edit_field"] = None
                 st.session_state["add_chat_edit_version"] += 1
                 st.rerun()

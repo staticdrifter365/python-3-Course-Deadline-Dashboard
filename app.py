@@ -11,6 +11,10 @@ import streamlit as st
 
 DATA_FILE = os.path.join(os.path.dirname(__file__), "deadlines.json")
 CATEGORIES = ["作業", "考試", "報告", "其他"]
+MAX_ANNOUNCEMENT_IMAGES = 5
+MAX_ANNOUNCEMENT_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_ANNOUNCEMENT_IMAGES_TOTAL_BYTES = 13 * 1024 * 1024
+ANNOUNCEMENT_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 REMINDER_LABELS = {
     "day_before_8am": "到期日前一天 08:00",
     "six_hours_before": "到期前 6 小時",
@@ -420,7 +424,42 @@ def validate_event(event, now, deadline_changed=True):
     return errors
 
 
-def extract_announcement_draft(announcement_text, course_name):
+def extract_announcement_draft(announcement_text, course_name, image_files=None):
+    if not isinstance(announcement_text, str) or not isinstance(course_name, str):
+        raise ValueError("公告文字或課程名稱格式不正確。")
+    announcement_text = announcement_text.strip()
+    image_files = image_files or []
+    if announcement_text and image_files:
+        raise ValueError("請選擇貼上公告文字或上傳圖片其中一種方式。")
+    if not announcement_text and not image_files:
+        raise ValueError("請貼上公告文字或上傳公告圖片。")
+    if len(image_files) > MAX_ANNOUNCEMENT_IMAGES:
+        raise ValueError(
+            f"公告圖片一次最多上傳 {MAX_ANNOUNCEMENT_IMAGES} 張。"
+        )
+
+    image_parts = []
+    total_image_bytes = 0
+    for index, image_file in enumerate(image_files, start=1):
+        mime_type = getattr(image_file, "type", None)
+        if mime_type not in ANNOUNCEMENT_IMAGE_MIME_TYPES:
+            raise ValueError(
+                f"第 {index} 張圖片格式不支援，請使用 PNG、JPG、JPEG 或 WEBP。"
+            )
+        image_data = image_file.getvalue()
+        if not image_data:
+            raise ValueError(f"第 {index} 張圖片是空檔案，請重新選取。")
+        if len(image_data) > MAX_ANNOUNCEMENT_IMAGE_BYTES:
+            raise ValueError(f"第 {index} 張圖片超過 10 MB，請縮小後重新上傳。")
+        total_image_bytes += len(image_data)
+        if total_image_bytes > MAX_ANNOUNCEMENT_IMAGES_TOTAL_BYTES:
+            raise ValueError(
+                "圖片合計超過 13 MB，請減少圖片或縮小後重新上傳。"
+            )
+        image_parts.append(
+            types.Part.from_bytes(data=image_data, mime_type=mime_type)
+        )
+
     api_key = st.secrets.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("找不到 GEMINI_API_KEY，請檢查 .streamlit/secrets.toml。")
@@ -445,15 +484,20 @@ def extract_announcement_draft(announcement_text, course_name):
         },
         "required": required_fields,
     }
+    response_schema_properties = {
+        "events": {
+            "type": "array",
+            "items": event_schema,
+        },
+    }
+    response_schema_required = ["events"]
+    if image_parts:
+        response_schema_properties["announcement_text"] = {"type": "string"}
+        response_schema_required.append("announcement_text")
     response_schema = {
         "type": "object",
-        "properties": {
-            "events": {
-                "type": "array",
-                "items": event_schema,
-            },
-        },
-        "required": ["events"],
+        "properties": response_schema_properties,
+        "required": response_schema_required,
     }
     prompt = (
         "請從以下課程公告整理所有不同且需要分別管理的課務事項，"
@@ -477,12 +521,23 @@ def extract_announcement_draft(announcement_text, course_name):
         "；若有提供，所有事項都使用該課程名稱。若未提供，從公告辨識課名；"
         "例如「Python 期末專題」中的 Python 是課程名稱、「期末專題」是事項名稱。"
         "只有確實無法判斷時才將欄位留空，不要因缺少欄位標籤而留空。"
-        f"\n公告原文：\n{announcement_text.strip()}"
     )
+    if image_parts:
+        prompt += (
+            "\n以下提供一張或多張課程公告圖片，請依上傳順序閱讀。"
+            "先將圖片中清楚可辨識的公告文字整理成完整轉錄稿，放入 "
+            "announcement_text；不要補造模糊或看不清楚的文字。"
+            "再根據轉錄內容整理 events；多張圖片若屬同一公告，請合併閱讀，"
+            "不可重複建立相同事項。"
+        )
+        contents = [prompt, *image_parts]
+    else:
+        contents = f"{prompt}\n公告原文：\n{announcement_text}"
+
     with genai.Client(api_key=api_key) as client:
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
-            contents=prompt,
+            contents=contents,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_json_schema=response_schema,
@@ -498,6 +553,18 @@ def extract_announcement_draft(announcement_text, course_name):
 
     if not isinstance(draft, dict) or not isinstance(draft.get("events"), list):
         raise ValueError("Gemini 回應缺少事項清單，請重試或改用手動輸入。")
+    if image_parts:
+        announcement_source_text = draft.get("announcement_text")
+        if (
+            not isinstance(announcement_source_text, str)
+            or not announcement_source_text.strip()
+        ):
+            raise ValueError(
+                "Gemini 未能辨識圖片中的公告文字，請換清晰圖片或改用手動輸入。"
+            )
+        announcement_source_text = announcement_source_text.strip()
+    else:
+        announcement_source_text = announcement_text
     if not draft["events"]:
         raise ValueError("公告中沒有辨識到課務事項，請改用手動輸入。")
 
@@ -524,7 +591,7 @@ def extract_announcement_draft(announcement_text, course_name):
         }
         if course_name.strip():
             event_draft["course_name"] = course_name.strip()
-        event_draft["source_text"] = announcement_text.strip()
+        event_draft["source_text"] = announcement_source_text
         event_drafts.append(event_draft)
     return event_drafts
 
@@ -1562,15 +1629,47 @@ def main():
     if st.session_state.pop("clear_ai_announcement_inputs", False):
         st.session_state["ai_course_hint"] = ""
         st.session_state["ai_announcement_text"] = ""
+        st.session_state["ai_image_upload_version"] = (
+            st.session_state.get("ai_image_upload_version", 0) + 1
+        )
 
     with st.expander(
         "AI 公告整理",
         expanded=bool(st.session_state.get("ai_drafts")),
     ):
         st.caption(
-            "按下「AI 整理公告」時，公告文字會傳送至 Google Gemini；"
-            "請先移除不必要的個人資料。AI 只會產生草稿，不會直接儲存。"
+            "按下「AI 整理公告」時，公告文字或圖片會傳送至 Google Gemini；"
+            "圖片輸入會增加 API 用量。請先移除不必要的個人資料。"
+            "原始圖片不會寫入期限資料檔；AI 只會產生草稿，不會直接儲存。"
         )
+        image_upload_version = st.session_state.get("ai_image_upload_version", 0)
+        ai_announcement_images = st.file_uploader(
+            "公告圖片（PNG、JPG、JPEG、WEBP；最多 5 張）",
+            type=["png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True,
+            key=f"ai_announcement_images_{image_upload_version}",
+            help="每張圖片最多 10 MB。文字與圖片請擇一提供。",
+        )
+        total_image_size = sum(
+            image_file.size for image_file in ai_announcement_images or []
+        )
+        if total_image_size > MAX_ANNOUNCEMENT_IMAGES_TOTAL_BYTES:
+            st.warning("所選圖片合計超過 13 MB，請減少圖片或縮小後重新上傳。")
+        else:
+            for image_file in ai_announcement_images or []:
+                if image_file.size > MAX_ANNOUNCEMENT_IMAGE_BYTES:
+                    st.warning(
+                        f"{image_file.name} 超過 10 MB，請縮小後重新上傳。"
+                    )
+                elif image_file.type not in ANNOUNCEMENT_IMAGE_MIME_TYPES:
+                    st.warning(f"{image_file.name} 的圖片格式不支援。")
+                else:
+                    st.image(image_file.getvalue(), caption=image_file.name)
+        if ai_announcement_images:
+            st.caption(
+                "圖片辨識出的公告文字會作為草稿來源；整理後請對照上方圖片核對。"
+            )
+
         with st.form("ai_announcement_form"):
             ai_course_hint = st.text_input(
                 "課程名稱（可選）",
@@ -1589,8 +1688,12 @@ def main():
             st.session_state["ai_draft_version"] = (
                 st.session_state.get("ai_draft_version", 0) + 1
             )
-            if not ai_announcement_text.strip():
-                st.error("請先貼上課程公告。")
+            has_announcement_text = bool(ai_announcement_text.strip())
+            has_announcement_images = bool(ai_announcement_images)
+            if has_announcement_text and has_announcement_images:
+                st.error("請選擇貼上公告文字或上傳圖片其中一種方式。")
+            elif not has_announcement_text and not has_announcement_images:
+                st.error("請貼上公告文字或上傳公告圖片。")
             else:
                 try:
                     with st.spinner("正在請 Gemini 整理公告..."):
@@ -1598,6 +1701,7 @@ def main():
                             extract_announcement_draft(
                                 ai_announcement_text,
                                 ai_course_hint,
+                                ai_announcement_images,
                             )
                         )
                     st.rerun()
@@ -1667,7 +1771,7 @@ def main():
                         key=f"ai_draft_summary_{draft_version}_{index}",
                     )
                     draft_source = st.text_area(
-                        "公告原文",
+                        "公告來源文字（圖片輸入為 AI 辨識文字）",
                         value=ai_draft["source_text"],
                         key=f"ai_draft_source_{draft_version}_{index}",
                     )

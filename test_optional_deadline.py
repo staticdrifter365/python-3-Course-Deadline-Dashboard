@@ -77,6 +77,96 @@ class OptionalDeadlineTests(unittest.TestCase):
             ],
         )
 
+    def test_yearless_month_day_uses_current_or_next_year(self):
+        now = datetime(2026, 12, 25, 12, 0)
+        current_year_event = make_event(due_date="12/28", due_time="23:59")
+        next_year_event = make_event(due_date="1月1日", due_time="23:59")
+
+        current_year_prepared, current_year_confirmation = prepare_deadline_event(
+            current_year_event,
+            now,
+        )
+        next_year_prepared, next_year_confirmation = prepare_deadline_event(
+            next_year_event,
+            now,
+        )
+
+        self.assertEqual("2026-12-28", current_year_prepared["due_date"])
+        self.assertEqual("2027-01-01", next_year_prepared["due_date"])
+        self.assertIn("推定為 2026-12-28", current_year_confirmation)
+        self.assertIn("推定為 2027-01-01", next_year_confirmation)
+
+    def test_yearless_date_already_past_rolls_forward(self):
+        event = make_event(due_date="12/24", due_time="23:59")
+
+        prepared, confirmation = prepare_deadline_event(
+            event,
+            datetime(2026, 12, 25, 12, 0),
+        )
+
+        self.assertEqual("2027-12-24", prepared["due_date"])
+        self.assertIn("推定為 2027-12-24", confirmation)
+
+    def test_yearless_same_day_with_past_time_rolls_forward(self):
+        event = make_event(due_date="12/25", due_time="11:59")
+
+        prepared, _ = prepare_deadline_event(
+            event,
+            datetime(2026, 12, 25, 12, 0),
+        )
+
+        self.assertEqual("2027-12-25", prepared["due_date"])
+
+    def test_yearless_chinese_date_with_weekday_is_parsed(self):
+        event = make_event(due_date="12月11日（五）", due_time="23:59")
+
+        prepared, _ = prepare_deadline_event(
+            event,
+            datetime(2026, 12, 4, 12, 0),
+        )
+
+        self.assertEqual("2026-12-11", prepared["due_date"])
+
+    def test_yearless_leap_day_uses_next_valid_year(self):
+        event = make_event(due_date="2/29", due_time="23:59")
+
+        prepared, confirmation = prepare_deadline_event(
+            event,
+            datetime(2026, 1, 1, 12, 0),
+        )
+
+        self.assertEqual("2028-02-29", prepared["due_date"])
+        self.assertIn("推定為 2028-02-29", confirmation)
+
+    def test_yearless_date_only_infers_year_before_next_day_default(self):
+        event = make_event(due_date="1/1")
+
+        prepared, confirmation = prepare_deadline_event(
+            event,
+            datetime(2026, 12, 25, 12, 0),
+        )
+
+        self.assertEqual("2027-01-02", prepared["due_date"])
+        self.assertEqual("00:00", prepared["due_time"])
+        self.assertIn("推定為 2027-01-01", confirmation)
+        self.assertIn("期限將設為 2027-01-02 00:00", confirmation)
+
+    def test_invalid_yearless_month_day_remains_partial(self):
+        event = make_event(due_date="2/30", due_time="23:59")
+
+        prepared, confirmation = prepare_deadline_event(
+            event,
+            datetime(2026, 1, 1, 12, 0),
+        )
+
+        self.assertEqual("2/30", prepared["due_date_partial"])
+        self.assertFalse(has_deadline(prepared))
+        self.assertNotIn("推定為", confirmation)
+
+    def test_date_only_at_maximum_date_reports_error(self):
+        with self.assertRaisesRegex(ValueError, "無法設定為隔天"):
+            prepare_deadline_event(make_event(due_date="9999-12-31"))
+
     def test_time_only_is_retained_without_reminders(self):
         event = make_event(due_time="17:00")
 

@@ -1,3 +1,5 @@
+"""測試月曆日期選取、月份切換和事項詳情顯示。"""
+
 import unittest
 from datetime import date
 
@@ -15,6 +17,7 @@ def make_event(
     summary="",
     source_text="",
 ):
+    """建立可設定完整或部分期限的測試事項字典。"""
     return {
         "id": event_id,
         "course_name": course_name,
@@ -30,6 +33,7 @@ def make_event(
 
 
 def create_calendar_app(events):
+    """建立只執行月曆元件的 Streamlit AppTest 頁面。"""
     source = """
 import app
 
@@ -39,7 +43,10 @@ app.render_deadline_calendar(EVENTS)
 
 
 class DeadlineCalendarTests(unittest.TestCase):
+    """用不同日期和事項清單測試月曆的互動功能。"""
+
     def test_calendar_includes_full_partial_date_but_does_not_guess(self):
+        """月曆只顯示可辨識的日期，不替模糊日期猜測月份或年份。"""
         events = [
             make_event(1, due_date="2026-12-20", due_time="23:59"),
             make_event(
@@ -74,6 +81,7 @@ class DeadlineCalendarTests(unittest.TestCase):
         self.assertEqual([], page.exception)
 
     def test_date_previews_use_truncated_course_name_and_category(self):
+        """日期預覽顯示縮短課名與類別，完整內容留給事項詳情。"""
         events = [
             make_event(
                 1,
@@ -96,6 +104,7 @@ class DeadlineCalendarTests(unittest.TestCase):
         )
 
     def test_calendar_event_selection_shows_full_details_and_can_be_toggled(self):
+        """選取月曆事項會展開摘要及原文，再點一次可取消選取。"""
         events = [
             make_event(
                 1,
@@ -158,6 +167,7 @@ class DeadlineCalendarTests(unittest.TestCase):
         self.assertEqual([], page.exception)
 
     def test_multiple_dates_can_be_selected_and_toggled_off(self):
+        """使用者可同時選取多個日期，也能逐一取消。"""
         events = [
             make_event(1, due_date="2026-12-20"),
             make_event(2, due_date="2026-12-21"),
@@ -195,6 +205,7 @@ class DeadlineCalendarTests(unittest.TestCase):
         self.assertEqual([], page.exception)
 
     def test_month_navigation_keeps_selected_dates(self):
+        """切換月份時保留已選日期，避免不必要地清除使用者選擇。"""
         page = create_calendar_app([]).run()
         page.session_state["calendar_month"] = date(2026, 12, 1)
         page.session_state["calendar_year_selector"] = 2026
@@ -214,6 +225,7 @@ class DeadlineCalendarTests(unittest.TestCase):
         self.assertEqual([], page.exception)
 
     def test_month_and_year_selectors_change_displayed_month(self):
+        """年月下拉選單會更新月曆顯示月份。"""
         page = create_calendar_app([]).run()
         page.selectbox(key="calendar_year_selector").select(2027).run()
         page.selectbox(key="calendar_month_selector").select(3).run()

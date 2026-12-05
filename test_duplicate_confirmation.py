@@ -1,3 +1,5 @@
+"""測試新增事項的確認表單與可能重複事項的防誤刪流程。"""
+
 import unittest
 
 import app
@@ -5,6 +7,7 @@ from streamlit.testing.v1 import AppTest
 
 
 def create_confirmation_app(pending):
+    """建立一般確認頁面，並用假儲存函式觀察是否真的確認。"""
     source = """
 import streamlit as st
 import app
@@ -23,6 +26,7 @@ app.render_pending_save_confirmation()
 
 
 def create_ai_confirmation_app(pending):
+    """建立 AI 區塊中的確認畫面，檢查表單是否放在正確位置。"""
     source = """
 import streamlit as st
 import app
@@ -38,7 +42,10 @@ app.render_pending_save_confirmation()
 
 
 class DuplicateConfirmationTests(unittest.TestCase):
+    """驗證二次確認表單能嵌入不同新增流程並阻止未確認儲存。"""
+
     def test_ai_confirmation_is_nested_under_ai_drafts(self):
+        """AI 草稿的確認表單會顯示在 AI 公告整理區塊內。"""
         pending = {
             "events": [],
             "message": "AI drafts saved",
@@ -64,6 +71,7 @@ class DuplicateConfirmationTests(unittest.TestCase):
         self.assertEqual([], app_test.exception)
 
     def test_manual_confirmation_can_render_inside_manual_expander(self):
+        """手動新增的確認表單會顯示在手動輸入區塊內。"""
         pending = {
             "events": [],
             "message": "Manual item saved",
@@ -98,6 +106,7 @@ app.render_pending_save_confirmation()
         self.assertEqual([], app_test.exception)
 
     def test_duplicate_is_not_saved_until_acknowledged_and_confirmed(self):
+        """可能重複時，必須先勾選確認並再次送出才執行儲存。"""
         pending = {
             "events": [],
             "message": "Possible duplicate",
@@ -127,6 +136,7 @@ app.render_pending_save_confirmation()
             app.save_and_refresh = original_save
 
     def test_deadline_confirmation_still_requires_explicit_submission(self):
+        """只有期限提示時不要求重複勾選，但仍須明確按確認送出。"""
         pending = {
             "events": [],
             "message": "Deadline confirmation",

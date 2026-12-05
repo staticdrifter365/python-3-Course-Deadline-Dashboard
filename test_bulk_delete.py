@@ -1,3 +1,5 @@
+"""測試單筆、全選及分區批次刪除的確認流程。"""
+
 import unittest
 from streamlit.testing.v1 import AppTest
 
@@ -7,6 +9,7 @@ def make_event(
     due_date="2026-12-20",
     due_time="23:59",
 ):
+    """建立單筆用於刪除測試的期限資料。"""
     return {
         "id": event_id,
         "course_name": "Python",
@@ -23,6 +26,7 @@ def make_event(
 
 
 def create_bulk_delete_app(events):
+    """用 AppTest 開啟主頁，並以假儲存函式記錄最後保留的 ID。"""
     source = """
 import streamlit as st
 from unittest.mock import patch
@@ -46,7 +50,10 @@ with patch.object(app, "load_events", return_value=events), patch.object(
 
 
 class BulkDeleteTests(unittest.TestCase):
+    """確認勾選和刪除不會意外移除未選取的事項。"""
+
     def test_select_all_and_clear_selection(self):
+        """全選和清除按鈕會正確設定每筆事項的勾選狀態。"""
         page = create_bulk_delete_app(
             [make_event(1), make_event(2), make_event(3)]
         ).run()
@@ -69,6 +76,7 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertEqual([], page.exception)
 
     def test_selected_events_require_confirmation_before_deletion(self):
+        """未勾選二次確認時不刪除，確認後只移除勾選事項。"""
         page = create_bulk_delete_app(
             [make_event(1), make_event(2), make_event(3)]
         ).run()
@@ -92,6 +100,7 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertEqual([], page.exception)
 
     def test_section_delete_controls_only_change_that_sections_selection(self):
+        """各清單區塊的全選及清除按鈕不會影響其他區塊。"""
         events = [
             make_event(1),
             make_event(2, due_date="", due_time=""),

@@ -1,20 +1,27 @@
+"""課程期限儀表板的主程式：整理資料、計算期限並顯示 Streamlit 介面。"""
+
+# 標準函式庫：處理日期、文字、檔案、JSON 與行事曆格式。
 import calendar
 import json
 import os
 import re
 from datetime import date, datetime, time, timedelta, timezone
 
+# 第三方套件：Gemini 負責 AI，Streamlit 負責網頁畫面與互動。
 from google import genai
 from google.genai import types
 import streamlit as st
 
 
+# 固定設定與共用清單：避免限制值、類別名稱散落在不同程式區塊。
 DATA_FILE = os.path.join(os.path.dirname(__file__), "deadlines.json")
 CATEGORIES = ["作業", "考試", "報告", "其他"]
 MAX_ANNOUNCEMENT_IMAGES = 5
 MAX_ANNOUNCEMENT_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_ANNOUNCEMENT_IMAGES_TOTAL_BYTES = 13 * 1024 * 1024
 ANNOUNCEMENT_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+TASK_PLAN_MIN_STEPS = 3
+TASK_PLAN_MAX_STEPS = 5
 REMINDER_LABELS = {
     "day_before_8am": "到期日前一天 08:00",
     "six_hours_before": "到期前 6 小時",
@@ -41,13 +48,17 @@ CHAT_FIELD_LABELS = {
 }
 
 
+# 第一區：日期與期限文字工具
 def parse_due_datetime(event):
+    """把事項字典中的完整日期和時間合成 datetime；不完整期限回傳 None。"""
+    # 部分期限只有文字，無法可靠地計算倒數或提醒，因此不當成完整日期。
     if event.get("due_date_partial") or event.get("due_time_partial"):
         return None
     due_date = event["due_date"].strip()
     due_time = event["due_time"].strip()
     if not due_date and not due_time:
         return None
+    # 日期和時間必須成對出現，避免只提供一半卻被當成有效期限。
     if not due_date or not due_time:
         raise ValueError("到期日期與時間必須同時提供。")
     return datetime.strptime(
@@ -57,6 +68,7 @@ def parse_due_datetime(event):
 
 
 def has_deadline(event):
+    """判斷事項是否有可計算的完整期限，避免不完整資料造成畫面中斷。"""
     if not isinstance(event.get("due_date"), str) or not isinstance(
         event.get("due_time"), str
     ):
@@ -68,6 +80,7 @@ def has_deadline(event):
 
 
 def format_partial_deadline(event):
+    """把只填日期或時間的文字整理成適合畫面顯示的字串。"""
     due_date = event.get("due_date_partial") or event.get("due_date", "")
     due_time = event.get("due_time_partial") or event.get("due_time", "")
     details = []
@@ -79,6 +92,7 @@ def format_partial_deadline(event):
 
 
 def format_deadline_display(event):
+    """將完整、部分或尚未設定的期限轉成一段顯示文字。"""
     if has_deadline(event):
         return f"{event['due_date']} {event['due_time']}"
     partial_deadline = format_partial_deadline(event)
@@ -88,6 +102,7 @@ def format_deadline_display(event):
 
 
 def parse_complete_date(value):
+    """只接受標準 YYYY-MM-DD 日期；格式錯誤時回傳 None。"""
     try:
         parsed_date = date.fromisoformat(value)
     except ValueError:
@@ -96,6 +111,7 @@ def parse_complete_date(value):
 
 
 def get_calendar_date(event):
+    """找出月曆可用的完整日期；不猜測不完整的日期文字。"""
     for field in ("due_date", "due_date_partial"):
         value = event.get(field, "")
         if isinstance(value, str):
@@ -106,6 +122,7 @@ def get_calendar_date(event):
 
 
 def shift_calendar_month(month_offset):
+    """依按鈕要求前進或後退月份，並同步更新年月選單。"""
     current_month = st.session_state["calendar_month"]
     month_index = current_month.year * 12 + current_month.month - 1 + month_offset
     year, month_index = divmod(month_index, 12)
@@ -116,12 +133,14 @@ def shift_calendar_month(month_offset):
 
 
 def update_calendar_month_from_selectors():
+    """把使用者在年月選單選擇的值寫回月曆目前月份。"""
     year = st.session_state["calendar_year_selector"]
     month = st.session_state["calendar_month_selector"]
     st.session_state["calendar_month"] = date(year, month, 1)
 
 
 def toggle_calendar_date(date_value):
+    """切換單一日期的選取狀態，並以排序後的日期清單保存。"""
     selected_dates = set(st.session_state["calendar_selected_dates"])
     if date_value in selected_dates:
         selected_dates.remove(date_value)
@@ -131,6 +150,7 @@ def toggle_calendar_date(date_value):
 
 
 def toggle_calendar_event(event_id):
+    """切換月曆中單一事項的選取狀態，用來顯示詳細內容。"""
     selected_event_ids = list(st.session_state["calendar_selected_event_ids"])
     if event_id in selected_event_ids:
         selected_event_ids.remove(event_id)
@@ -140,6 +160,7 @@ def toggle_calendar_event(event_id):
 
 
 def parse_complete_time(value):
+    """檢查時分字串是否為有效的 24 小時制時間，無效時回傳 None。"""
     parts = value.split(":")
     if (
         len(parts) != 2
@@ -157,10 +178,12 @@ def parse_complete_time(value):
 
 
 def clear_date_selection(widget_key):
+    """清除 Streamlit 日期選擇器的值，讓使用者可以改填部分日期。"""
     st.session_state[widget_key] = None
 
 
 def parse_month_day(value):
+    """從「12月28日」或「12/28」等文字擷取月份與日期兩個整數。"""
     value = value.strip()
     value = re.sub(
         r"\s*(?:[（(](?:星期|週|周)?[一二三四五六日天][）)]|"
@@ -180,11 +203,13 @@ def parse_month_day(value):
 
 
 def infer_month_day_year(value, now, parsed_time):
+    """替未寫年份的月日尋找最近、且依目前時間尚未過期的年份。"""
     month_day = parse_month_day(value)
     if month_day is None:
         return None
 
     month, day = month_day
+    # 從今年開始逐年嘗試，直到找到有效且尚未過期的日期。
     for year in range(now.year, min(now.year + 9, 10000)):
         try:
             candidate = date(year, month, day)
@@ -201,8 +226,10 @@ def infer_month_day_year(value, now, parsed_time):
 
 
 def prepare_deadline_event(event, now=None):
+    """整理使用者期限輸入，回傳標準事項字典與需要確認的提示文字。"""
     if now is None:
         now = datetime.now()
+    # 複製字典後再修改，避免改到呼叫此函式前的原始草稿。
     prepared_event = dict(event)
     due_date = event.get("due_date", "")
     due_time = event.get("due_time", "")
@@ -244,6 +271,7 @@ def prepare_deadline_event(event, now=None):
 
     prepared_event["due_date_partial"] = ""
     prepared_event["due_time_partial"] = ""
+    # 完整日期與時間可直接保存，不需要把期限改成部分文字。
     if parsed_date and parsed_time:
         prepared_event["due_date"] = parsed_date.isoformat()
         prepared_event["due_time"] = parsed_time.strftime("%H:%M")
@@ -253,6 +281,7 @@ def prepare_deadline_event(event, now=None):
     prepared_event["due_time"] = ""
     prepared_event["read_reminders"] = []
 
+    # 只有完整日期時，先向使用者說明會採用隔天 00:00。
     if parsed_date and not time_text:
         try:
             next_day = parsed_date + timedelta(days=1)
@@ -268,6 +297,7 @@ def prepare_deadline_event(event, now=None):
         )
         return prepared_event, confirmation_message
 
+    # 只有時間或資訊不完整時保留文字，但不啟用提醒。
     if not date_text and parsed_time:
         prepared_event["due_time_partial"] = parsed_time.strftime("%H:%M")
         return prepared_event, (
@@ -290,13 +320,96 @@ def prepare_deadline_event(event, now=None):
 
 
 def event_deadline_sort_key(event):
+    """提供排序用的二元組，讓完整期限排前面、無期限事項排後面。"""
     due_datetime = parse_due_datetime(event)
     if due_datetime is None:
         return (1, datetime.max)
     return (0, due_datetime)
 
 
+# 第二區：資料驗證與 JSON 儲存
+def deadline_evidence_matches(event):
+    """忽略空白差異，檢查 AI 引用的期限句子是否出現在公告原文。"""
+    evidence = event.get("deadline_evidence", "")
+    source_text = event.get("source_text", "")
+    if not isinstance(evidence, str) or not isinstance(source_text, str):
+        return False
+    normalized_evidence = re.sub(r"\s+", "", evidence)
+    normalized_source = re.sub(r"\s+", "", source_text)
+    return bool(normalized_evidence and normalized_evidence in normalized_source)
+
+
+def validate_task_step_records(task_steps, index):
+    """檢查步驟清單中的名稱、建議日期和完成狀態是否為正確型別。"""
+    if not isinstance(task_steps, list):
+        raise ValueError(f"第 {index} 筆資料的 task_steps 欄位格式錯誤。")
+    for step_index, step in enumerate(task_steps, start=1):
+        if not isinstance(step, dict):
+            raise ValueError(
+                f"第 {index} 筆資料的第 {step_index} 個計畫步驟格式錯誤。"
+            )
+        title = step.get("title")
+        target_date = step.get("target_date", "")
+        completed = step.get("completed")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(
+                f"第 {index} 筆資料的第 {step_index} 個計畫步驟缺少名稱。"
+            )
+        if not isinstance(target_date, str) or type(completed) is not bool:
+            raise ValueError(
+                f"第 {index} 筆資料的第 {step_index} 個計畫步驟欄位格式錯誤。"
+            )
+        if target_date:
+            try:
+                parsed_date = date.fromisoformat(target_date)
+            except ValueError as error:
+                raise ValueError(
+                    f"第 {index} 筆資料的第 {step_index} 個步驟日期格式錯誤。"
+                ) from error
+            if parsed_date.isoformat() != target_date:
+                raise ValueError(
+                    f"第 {index} 筆資料的第 {step_index} 個步驟日期格式錯誤。"
+                )
+
+
+def validate_task_steps_for_event(task_steps, event, now, require_suggestions):
+    """驗證任務日期是否符合事項期限與日期先後規則。"""
+    validate_task_step_records(task_steps, event.get("id", 1))
+    due_datetime = parse_due_datetime(event)
+    has_future_deadline = due_datetime is not None and due_datetime > now
+    previous_target_date = None
+    for step_index, step in enumerate(task_steps, start=1):
+        target_date_text = step.get("target_date", "")
+        if require_suggestions and has_future_deadline and not target_date_text:
+            raise ValueError(
+                f"第 {step_index} 個步驟缺少建議日期，請補上日期後再儲存。"
+            )
+        if require_suggestions and not has_future_deadline and target_date_text:
+            raise ValueError(
+                "沒有完整且尚未到期的期限時，AI 計畫步驟不應預設日期。"
+            )
+        if not target_date_text:
+            continue
+        target_date = date.fromisoformat(target_date_text)
+        if require_suggestions and (
+            previous_target_date is not None
+            and target_date < previous_target_date
+        ):
+            raise ValueError("AI 計畫步驟日期需依步驟順序排列。")
+        if has_future_deadline and target_date > due_datetime.date():
+            raise ValueError(
+                f"第 {step_index} 個步驟日期不能晚於課業期限。"
+            )
+        if require_suggestions and target_date < now.date():
+            raise ValueError(
+                f"第 {step_index} 個建議日期已早於目前日期，請重新產生計畫。"
+            )
+        previous_target_date = target_date
+
+
 def validate_saved_event(event, index):
+    """檢查從 JSON 讀出的單筆事項；錯誤資料會明確停止載入。"""
+    # 這些欄位是舊資料也必須具備的基本文字欄位。
     required_string_fields = [
         "course_name",
         "title",
@@ -313,6 +426,12 @@ def validate_saved_event(event, index):
     for field in required_string_fields:
         if not isinstance(event.get(field), str):
             raise ValueError(f"第 {index} 筆資料的 {field} 欄位缺少或不是文字。")
+    if "deadline_evidence" in event and not isinstance(
+        event["deadline_evidence"],
+        str,
+    ):
+        raise ValueError(f"第 {index} 筆資料的 deadline_evidence 欄位格式錯誤。")
+    validate_task_step_records(event.get("task_steps", []), index)
     if event["category"] not in CATEGORIES:
         raise ValueError(f"第 {index} 筆資料的類別無效。")
     for field in ("due_date_partial", "due_time_partial"):
@@ -339,8 +458,10 @@ def validate_saved_event(event, index):
 
 
 def save_events(events, path=DATA_FILE):
+    """將事項清單寫入暫存檔，再替換正式 JSON，降低寫檔中斷風險。"""
     temporary_path = path + ".tmp"
     try:
+        # 先完整寫暫存檔，成功後再用作業系統替換正式檔。
         with open(temporary_path, "w", encoding="utf-8") as file:
             json.dump(events, file, ensure_ascii=False, indent=2)
         os.replace(temporary_path, path)
@@ -349,10 +470,12 @@ def save_events(events, path=DATA_FILE):
 
 
 def load_events(path=DATA_FILE):
+    """讀取並驗證 JSON 事項清單；檔案不存在時建立空清單。"""
     if not os.path.exists(path):
         save_events([], path)
         return []
 
+    # 區分 JSON 格式、文字編碼錯誤，讓使用者知道為何資料讀取失敗。
     try:
         with open(path, "r", encoding="utf-8") as file:
             events = json.load(file)
@@ -363,12 +486,14 @@ def load_events(path=DATA_FILE):
 
     if not isinstance(events, list):
         raise ValueError("deadlines.json 最外層必須是 JSON 陣列；原始檔案未被修改。")
+    # 每一筆都通過欄位檢查後，才把整份清單交給介面使用。
     for index, event in enumerate(events, start=1):
         validate_saved_event(event, index)
     return events
 
 
 def get_next_id(events):
+    """找出目前最大的事項編號，再加一作為新事項的唯一編號。"""
     largest_id = 0
     for event in events:
         if event["id"] > largest_id:
@@ -377,6 +502,7 @@ def get_next_id(events):
 
 
 def validate_event(event, now, deadline_changed=True):
+    """檢查表單中的必填文字、期限格式與過期狀態，回傳錯誤清單。"""
     errors = []
     required_fields = {
         "course_name": "課程名稱",
@@ -424,7 +550,9 @@ def validate_event(event, now, deadline_changed=True):
     return errors
 
 
+# 第三區：Gemini 公告辨識與任務計畫
 def extract_announcement_draft(announcement_text, course_name, image_files=None):
+    """把公告文字或圖片送給 Gemini，回傳尚未儲存的事項草稿清單。"""
     if not isinstance(announcement_text, str) or not isinstance(course_name, str):
         raise ValueError("公告文字或課程名稱格式不正確。")
     announcement_text = announcement_text.strip()
@@ -438,6 +566,7 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
             f"公告圖片一次最多上傳 {MAX_ANNOUNCEMENT_IMAGES} 張。"
         )
 
+    # 把每張已檢查過的圖片轉成 Gemini 多模態請求可以使用的資料片段。
     image_parts = []
     total_image_bytes = 0
     for index, image_file in enumerate(image_files, start=1):
@@ -464,6 +593,7 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
     if not api_key:
         raise ValueError("找不到 GEMINI_API_KEY，請檢查 .streamlit/secrets.toml。")
 
+    # 定義 Gemini 每筆草稿必須回傳的欄位，以及可選的摘要和期限依據。
     required_fields = [
         "course_name",
         "title",
@@ -471,7 +601,7 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
         "due_date",
         "due_time",
     ]
-    draft_fields = required_fields + ["summary"]
+    draft_fields = required_fields + ["summary", "deadline_evidence"]
     event_schema = {
         "type": "object",
         "properties": {
@@ -481,6 +611,7 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
             "due_date": {"type": "string"},
             "due_time": {"type": "string"},
             "summary": {"type": "string"},
+            "deadline_evidence": {"type": "string"},
         },
         "required": required_fields,
     }
@@ -516,6 +647,8 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
         "若沒有足以整理的摘要資訊，summary 可留空。"
         "不套用固定要點數；保留日期、繳交內容、格式、檔名、平台及注意事項，"
         "不要把其他事項的內容混入，也不要遺漏重要規定。"
+        "每筆事項另提供 deadline_evidence，複製公告中直接支持該期限的短句；"
+        "須盡量保持原文，不要改寫或從摘要推測。公告沒有明確期限依據時留空。"
         "如沒有任何可辨識的課務事項，events 回傳空陣列。"
         f"\n使用者提供的課程名稱提示：{course_name.strip() or '未提供'}"
         "；若有提供，所有事項都使用該課程名稱。若未提供，從公告辨識課名；"
@@ -534,6 +667,7 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
     else:
         contents = f"{prompt}\n公告原文：\n{announcement_text}"
 
+    # 只有使用者送出表單時才會執行到這裡，並將公告傳給 Gemini。
     with genai.Client(api_key=api_key) as client:
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
@@ -568,6 +702,7 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
     if not draft["events"]:
         raise ValueError("公告中沒有辨識到課務事項，請改用手動輸入。")
 
+    # 逐筆檢查模型回應，再整理成程式內一致的事項字典。
     event_drafts = []
     for index, event in enumerate(draft["events"], start=1):
         if not isinstance(event, dict) or any(
@@ -579,6 +714,13 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
         if "summary" in event and not isinstance(event["summary"], str):
             raise ValueError(
                 f"Gemini 第 {index} 筆草稿摘要格式不正確，請重試或改用手動輸入。"
+            )
+        if "deadline_evidence" in event and not isinstance(
+            event["deadline_evidence"],
+            str,
+        ):
+            raise ValueError(
+                f"Gemini 第 {index} 筆期限依據格式不正確，請重試或改用手動輸入。"
             )
         if event["category"] not in CATEGORIES and event["category"] != "":
             raise ValueError(
@@ -596,20 +738,144 @@ def extract_announcement_draft(announcement_text, course_name, image_files=None)
     return event_drafts
 
 
+def generate_task_plan(event, now):
+    """請 Gemini 為一筆事項建議步驟，驗證後回傳可編輯的計畫草稿。"""
+    api_key = st.secrets.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("找不到 GEMINI_API_KEY，請檢查 .streamlit/secrets.toml。")
+
+    # AI 建議日期只會用在完整且尚未到期的期限上。
+    due_datetime = parse_due_datetime(event)
+    has_future_deadline = due_datetime is not None and due_datetime > now
+    deadline_text = (
+        f"{event['due_date']} {event['due_time']}"
+        if has_future_deadline
+        else "沒有完整且尚未到期的期限"
+    )
+    # JSON schema 指示模型回傳 steps 清單，每步包含標題和建議日期。
+    step_schema = {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "target_date": {"type": "string"},
+        },
+        "required": ["title", "target_date"],
+    }
+    response_schema = {
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "items": step_schema,
+            },
+        },
+        "required": ["steps"],
+    }
+    prompt = (
+        "請為以下單一課業事項拆解成 3 到 5 個具體、可執行的步驟。"
+        "只能根據事項名稱與公告摘要規劃，不要捏造公告未提及的繳交規定。"
+        "若有完整且尚未到期的期限，為每個步驟安排 YYYY-MM-DD 建議日期，"
+        "依步驟順序排列，日期不得早於目前日期或晚於期限。"
+        "若沒有完整且尚未到期的期限，每個 target_date 必須留空字串。"
+        "日期只是建議；使用者會檢查、修改並確認後才保存。"
+        f"\n目前日期時間：{now:%Y-%m-%d %H:%M}"
+        f"\n課程：{event['course_name']}"
+        f"\n事項：{event['title']}"
+        f"\n類別：{event['category']}"
+        f"\n期限：{deadline_text}"
+        f"\n公告摘要：{event['summary'].strip() or '未提供'}"
+    )
+    # 把這筆事項需要的摘要資料傳給模型，不傳送公告原文。
+    with genai.Client(api_key=api_key) as client:
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_json_schema=response_schema,
+            ),
+        )
+
+    if not response.text:
+        raise ValueError("Gemini 已回應，但沒有傳回任務計畫。")
+    try:
+        draft = json.loads(response.text)
+    except json.JSONDecodeError as error:
+        raise ValueError("Gemini 回應不是有效的任務計畫 JSON。") from error
+    if not isinstance(draft, dict) or not isinstance(draft.get("steps"), list):
+        raise ValueError("Gemini 回應缺少任務步驟清單，請重試。")
+    if not TASK_PLAN_MIN_STEPS <= len(draft["steps"]) <= TASK_PLAN_MAX_STEPS:
+        raise ValueError(
+            f"任務計畫需包含 {TASK_PLAN_MIN_STEPS} 到 "
+            f"{TASK_PLAN_MAX_STEPS} 個步驟，請重試。"
+        )
+
+    # 把模型回傳的每個步驟轉成包含完成狀態的字典。
+    steps = []
+    for index, step in enumerate(draft["steps"], start=1):
+        if (
+            not isinstance(step, dict)
+            or not isinstance(step.get("title"), str)
+            or not isinstance(step.get("target_date"), str)
+            or not step["title"].strip()
+        ):
+            raise ValueError(f"Gemini 第 {index} 個任務步驟格式不完整。")
+        steps.append(
+            {
+                "title": step["title"].strip(),
+                "target_date": step["target_date"].strip(),
+                "completed": False,
+            }
+        )
+    validate_task_steps_for_event(
+        steps,
+        event,
+        now,
+        require_suggestions=True,
+    )
+    return steps
+
+
+def get_deadline_density(events, now, window_days=7):
+    """依日期整理指定天數內的完整未來期限，不把它當成工作時數。"""
+    if type(window_days) is not int or window_days < 1:
+        raise ValueError("期限統計天數必須是正整數。")
+    try:
+        window_end = now + timedelta(days=window_days)
+    except OverflowError:
+        window_end = datetime.max
+
+    # 字典的 key 是日期，value 是同一天到期的事項清單。
+    events_by_date = {}
+    for event in events:
+        due_datetime = parse_due_datetime(event)
+        if due_datetime is None or not now < due_datetime <= window_end:
+            continue
+        events_by_date.setdefault(due_datetime.date(), []).append(event)
+    return events_by_date
+
+
+# 第四區：事項新增、修改與刪除
 def add_event(events, new_event):
+    """複製原清單、替新事項編號並回傳新增後的清單。"""
+    # 複製每個事項，避免修改舊清單；再為新字典補上預設欄位。
     updated_events = [dict(event) for event in events]
     saved_event = dict(new_event)
     saved_event["id"] = get_next_id(events)
     saved_event.setdefault("due_date_partial", "")
     saved_event.setdefault("due_time_partial", "")
+    saved_event.setdefault("deadline_evidence", "")
+    saved_event.setdefault("task_steps", [])
     saved_event["read_reminders"] = []
     updated_events.append(saved_event)
     return updated_events
 
 
 def update_event(events, event_id, updates):
+    """只修改指定 ID 的事項；期限變更時清除舊提醒已讀狀態。"""
     updated_events = []
     found = False
+    # 逐筆複製清單，只對 ID 相同的那筆合併更新內容。
     for event in events:
         updated_event = dict(event)
         if event["id"] == event_id:
@@ -623,6 +889,7 @@ def update_event(events, event_id, updates):
                 or updated_event.get("due_time_partial", "")
                 != event.get("due_time_partial", "")
             )
+            # 期限變更後，舊提醒時間不再適用，所以清空已讀狀態。
             updated_event["read_reminders"] = (
                 []
                 if deadline_changed or not has_deadline(updated_event)
@@ -636,20 +903,24 @@ def update_event(events, event_id, updates):
 
 
 def delete_events(events, event_ids):
+    """批次移除指定 ID，並回傳新清單，不直接改動原本的清單。"""
     event_ids = set(event_ids)
     return [dict(event) for event in events if event["id"] not in event_ids]
 
 
 def delete_event(events, event_id):
+    """刪除單一事項；內部重用批次刪除函式，避免重複邏輯。"""
     return delete_events(events, {event_id})
 
 
 def set_bulk_delete_selection(event_ids, selected):
+    """更新 Streamlit 中批次刪除的已選事項編號。"""
     for event_id in event_ids:
         st.session_state[f"bulk_delete_{event_id}"] = selected
 
 
 def request_bulk_delete(event_ids):
+    """先記錄待刪除的 ID，等待畫面要求使用者再次確認。"""
     version = st.session_state.get("bulk_delete_confirmation_version", 0) + 1
     st.session_state["bulk_delete_confirmation_version"] = version
     st.session_state["pending_bulk_delete"] = {
@@ -659,6 +930,7 @@ def request_bulk_delete(event_ids):
 
 
 def render_section_bulk_delete_controls(events, section):
+    """顯示某一清單區塊專用的全選、清除選取與批次刪除按鈕。"""
     event_ids = [event["id"] for event in events]
     selected_event_ids = [
         event_id
@@ -690,7 +962,9 @@ def render_section_bulk_delete_controls(events, section):
     )
 
 
+# 第五區：提醒計算、篩選與日曆匯出
 def find_duplicate_event(events, course_name, title, due_datetime):
+    """檢查課程、事項名稱和期限都相同的可能重複事項。"""
     for event in events:
         if (
             event["course_name"] == course_name.strip()
@@ -702,6 +976,7 @@ def find_duplicate_event(events, course_name, title, due_datetime):
 
 
 def get_current_time(use_test_time=False, test_date=None, test_time=None):
+    """回傳電腦時間或測試時間，讓提醒可以在不改系統時間下驗證。"""
     if use_test_time:
         if not isinstance(test_date, date) or not isinstance(test_time, time):
             raise ValueError("測試模式需要有效的日期與時間。")
@@ -710,6 +985,7 @@ def get_current_time(use_test_time=False, test_date=None, test_time=None):
 
 
 def get_countdown(due_date, due_time, now):
+    """計算到期剩餘日、時、分，並同時回傳是否已過期。"""
     due_datetime = parse_due_datetime(
         {"due_date": due_date, "due_time": due_time}
     )
@@ -726,9 +1002,11 @@ def get_countdown(due_date, due_time, now):
 
 
 def get_pending_reminders(events, now, dismissed_reminders=None):
+    """找出已到提醒時刻、尚未過期且尚未標記已讀的提醒。"""
     if dismissed_reminders is None:
         dismissed_reminders = []
     pending = []
+    # 逐筆事項計算三種提醒時間，再保留目前已到提醒時間的項目。
     for event in events:
         due_datetime = parse_due_datetime(event)
         if due_datetime is None or now >= due_datetime:
@@ -742,6 +1020,7 @@ def get_pending_reminders(events, now, dismissed_reminders=None):
             "six_hours_before": due_datetime - timedelta(hours=6),
             "one_hour_before": due_datetime - timedelta(hours=1),
         }
+        # code 是儲存用代碼，label 是畫面顯示文字。
         for code, reminder_time in reminder_times.items():
             reminder_key = f"{event['id']}:{code}"
             if (
@@ -762,9 +1041,11 @@ def get_pending_reminders(events, now, dismissed_reminders=None):
 
 
 def get_read_reminders(events, now, dismissed_reminders=None, test_mode=False):
+    """整理仍有效的已讀提醒；測試模式的狀態只存在頁面記憶體。"""
     if dismissed_reminders is None:
         dismissed_reminders = []
     read_reminders = []
+    # 已過期或沒有完整期限的事項不顯示提醒狀態。
     for event in events:
         due_datetime = parse_due_datetime(event)
         if due_datetime is None or now >= due_datetime:
@@ -790,10 +1071,12 @@ def get_read_reminders(events, now, dismissed_reminders=None, test_mode=False):
 
 
 def mark_reminder_read(events, event_id, reminder_code, test_mode=False):
+    """複製事項清單並將指定提醒標為已讀；測試模式不修改資料。"""
     if reminder_code not in REMINDER_LABELS:
         raise ValueError("無效的提醒代碼。")
     updated_events = []
     found = False
+    # 複製每筆字典與提醒清單，避免直接修改原始資料。
     for event in events:
         updated_event = dict(event)
         updated_event["read_reminders"] = list(event["read_reminders"])
@@ -808,10 +1091,12 @@ def mark_reminder_read(events, event_id, reminder_code, test_mode=False):
 
 
 def mark_reminder_unread(events, event_id, reminder_code):
+    """將指定提醒從已讀代碼清單移除，讓提醒再次出現。"""
     if reminder_code not in REMINDER_LABELS:
         raise ValueError("無效的提醒代碼。")
     updated_events = []
     found = False
+    # 只從指定事項的 read_reminders 清單移除該提醒代碼。
     for event in events:
         updated_event = dict(event)
         updated_event["read_reminders"] = list(event["read_reminders"])
@@ -826,6 +1111,7 @@ def mark_reminder_unread(events, event_id, reminder_code):
 
 
 def filter_events(events, course_name="全部", category="全部"):
+    """依課程與類別篩選事項，並按期限排序後回傳新清單。"""
     filtered_events = []
     for event in events:
         if course_name != "全部" and event["course_name"] != course_name:
@@ -838,6 +1124,7 @@ def filter_events(events, course_name="全部", category="全部"):
 
 
 def escape_ics_text(value):
+    """轉義 iCalendar 文字中的特殊符號，避免輸出格式被破壞。"""
     return (
         value.replace("\\", "\\\\")
         .replace("\r\n", "\n")
@@ -849,6 +1136,7 @@ def escape_ics_text(value):
 
 
 def format_ics_duration(duration):
+    """把 Python 時間差轉成 iCalendar 使用的期間文字。"""
     total_seconds = int(abs(duration.total_seconds()))
     days, remaining_seconds = divmod(total_seconds, 86400)
     hours, remaining_seconds = divmod(remaining_seconds, 3600)
@@ -871,12 +1159,14 @@ def format_ics_duration(duration):
 
 
 def export_ics(events):
+    """把完整期限轉成可下載匯入的 iCalendar 文字，附上三個提醒。"""
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
         "PRODID:-//NCU//Course Deadline Dashboard//ZH",
         "CALSCALE:GREGORIAN",
     ]
+    # iCalendar 只接受有完整日期和時間的事項。
     for event in events:
         start = parse_due_datetime(event)
         if start is None:
@@ -892,6 +1182,7 @@ def export_ics(events):
         description = "\n".join(description_lines)
         local_start = start.replace(tzinfo=TAIWAN_TIMEZONE)
         local_end = end.replace(tzinfo=TAIWAN_TIMEZONE)
+        # 這些時間會寫成 VEVENT 裡的 VALARM 提醒區塊。
         reminder_times = {
             "day_before_8am": datetime.combine(
                 start.date() - timedelta(days=1),
@@ -932,7 +1223,9 @@ def export_ics(events):
     return "\r\n".join(lines) + "\r\n"
 
 
+# 第六區：表單儲存確認與畫面元件
 def show_flash_message():
+    """取出一次性成功或警告訊息，顯示後就從頁面狀態移除。"""
     message = st.session_state.pop("flash_message", None)
     if message:
         message_type = st.session_state.pop("flash_type", "success")
@@ -951,11 +1244,13 @@ def save_and_refresh(
     clear_pending_deadline_save=False,
     edit_form_version=None,
 ):
+    """儲存事項清單；成功後保存提示並重新整理 Streamlit 頁面。"""
     try:
         save_events(events)
     except OSError as error:
         st.error(str(error))
         return
+    # 寫檔成功後才清理輸入狀態和設定顯示成功訊息。
     if reset_chat:
         reset_add_chat()
     if ai_drafts_after_save is not None:
@@ -983,6 +1278,8 @@ def request_save_confirmation(
     edit_form_version=None,
     duplicate_confirmation_required=False,
 ):
+    """需要使用者確認時暫存變更；不需確認則直接呼叫儲存流程。"""
+    # 沒有任何警告時可直接儲存；否則先把清單放入 session_state 等待確認。
     if not confirmation_messages and not duplicate_confirmation_required:
         save_and_refresh(
             events,
@@ -1015,6 +1312,7 @@ def request_save_confirmation(
 
 
 def render_pending_save_confirmation(location="page"):
+    """顯示期限或重複事項的二次確認表單，確認前不寫入資料檔。"""
     pending = st.session_state.get("pending_deadline_save")
     if not pending:
         return
@@ -1078,7 +1376,179 @@ def render_pending_save_confirmation(location="page"):
         )
 
 
+def render_task_plan(event, now, events):
+    """顯示步驟進度、編輯表單及 AI 計畫草稿確認流程。"""
+    event_id = event["id"]
+    task_steps = event.get("task_steps", [])
+    draft_key = f"task_plan_draft_{event_id}"
+    draft_steps = st.session_state.get(draft_key)
+    draft_version_key = f"task_plan_draft_version_{event_id}"
+    saved_form_version_key = f"task_plan_form_version_{event_id}"
+    pending_action = (
+        st.session_state.get("pending_bulk_delete") is not None
+        or st.session_state.get("pending_deadline_save") is not None
+    )
+
+    st.markdown("#### 任務拆解與進度")
+    if task_steps:
+        # sum 把 True 當作 1 相加，算出已完成的步驟數。
+        completed_count = sum(step["completed"] for step in task_steps)
+        st.progress(completed_count / len(task_steps))
+        st.caption(f"已完成 {completed_count}／{len(task_steps)} 個步驟")
+    elif draft_steps is None:
+        st.caption("尚未建立步驟；可請 AI 根據事項名稱與摘要提出計畫。")
+
+    # 有 AI 草稿時先讓使用者審核；這時不顯示正式步驟的編輯表單。
+    if draft_steps is not None:
+        if task_steps:
+            st.warning("儲存新計畫會取代目前步驟及完成狀態。")
+        st.info("以下是可編輯的 AI 建議，尚未儲存。")
+        draft_version = st.session_state.get(draft_version_key, 0)
+        with st.form(f"task_plan_draft_form_{event_id}_{draft_version}"):
+            edited_steps = []
+            # 每個步驟是 dict，index 用於讓每個輸入框都有不重複的 key。
+            for index, step in enumerate(draft_steps):
+                columns = st.columns([5, 2, 1])
+                title = columns[0].text_input(
+                    "步驟",
+                    value=step["title"],
+                    key=f"task_plan_draft_title_{event_id}_{draft_version}_{index}",
+                )
+                target_date = columns[1].text_input(
+                    "建議日期",
+                    value=step["target_date"],
+                    placeholder="留白代表未排日期",
+                    key=f"task_plan_draft_date_{event_id}_{draft_version}_{index}",
+                )
+                completed = columns[2].checkbox(
+                    "完成",
+                    value=step["completed"],
+                    key=f"task_plan_draft_done_{event_id}_{draft_version}_{index}",
+                )
+                edited_steps.append(
+                    {
+                        "title": title,
+                        "target_date": target_date,
+                        "completed": completed,
+                    }
+                )
+            # 既有計畫只有在使用者明確勾選後才可被新計畫取代。
+            replace_confirmed = False
+            # 沒有待審核草稿時，編輯並保存目前已確認的步驟和完成狀態。
+            if task_steps:
+                replace_confirmed = st.checkbox(
+                    "我確認以新計畫取代目前計畫並重設完成狀態",
+                    key=f"task_plan_replace_{event_id}_{draft_version}",
+                )
+            plan_columns = st.columns(2)
+            discard_draft = plan_columns[0].form_submit_button("取消新計畫")
+            save_draft = plan_columns[1].form_submit_button(
+                "儲存計畫",
+                disabled=pending_action,
+            )
+
+        if discard_draft:
+            st.session_state.pop(draft_key, None)
+            st.rerun()
+        if save_draft:
+            if task_steps and not replace_confirmed:
+                st.error("請先確認是否取代目前計畫。")
+            else:
+                try:
+                    validate_task_steps_for_event(
+                        edited_steps,
+                        event,
+                        now,
+                        require_suggestions=True,
+                    )
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    updated_events = update_event(
+                        events,
+                        event_id,
+                        {"task_steps": edited_steps},
+                    )
+                    st.session_state.pop(draft_key, None)
+                    st.session_state[saved_form_version_key] = (
+                        st.session_state.get(saved_form_version_key, 0) + 1
+                    )
+                    save_and_refresh(updated_events, "任務計畫已儲存。")
+        return
+
+    if task_steps:
+        form_version = st.session_state.get(saved_form_version_key, 0)
+        with st.form(f"task_plan_saved_form_{event_id}_{form_version}"):
+            edited_steps = []
+            for index, step in enumerate(task_steps):
+                columns = st.columns([5, 2, 1])
+                title = columns[0].text_input(
+                    "步驟",
+                    value=step["title"],
+                    key=f"task_plan_title_{event_id}_{form_version}_{index}",
+                )
+                target_date = columns[1].text_input(
+                    "建議日期",
+                    value=step["target_date"],
+                    placeholder="留白代表未排日期",
+                    key=f"task_plan_date_{event_id}_{form_version}_{index}",
+                )
+                completed = columns[2].checkbox(
+                    "完成",
+                    value=step["completed"],
+                    key=f"task_plan_done_{event_id}_{form_version}_{index}",
+                )
+                edited_steps.append(
+                    {
+                        "title": title,
+                        "target_date": target_date,
+                        "completed": completed,
+                    }
+                )
+            save_progress = st.form_submit_button(
+                "儲存步驟與進度",
+                disabled=pending_action,
+            )
+        if save_progress:
+            try:
+                validate_task_steps_for_event(
+                    edited_steps,
+                    event,
+                    now,
+                    require_suggestions=False,
+                )
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                updated_events = update_event(
+                    events,
+                    event_id,
+                    {"task_steps": edited_steps},
+                )
+                st.session_state[saved_form_version_key] = form_version + 1
+                save_and_refresh(updated_events, "步驟與進度已更新。")
+
+    # Gemini 只在按下按鈕時呼叫；回應先存入 session_state，不直接寫檔。
+    if st.button(
+        "AI 重新拆解計畫" if task_steps else "AI 拆解任務",
+        key=f"generate_task_plan_{event_id}",
+        disabled=pending_action,
+    ):
+        try:
+            with st.spinner("正在請 Gemini 建議任務步驟..."):
+                plan_steps = generate_task_plan(event, now)
+        except (ValueError, genai.errors.APIError) as error:
+            st.error(f"任務計畫產生失敗：{error}")
+        else:
+            st.session_state[draft_key] = plan_steps
+            st.session_state[draft_version_key] = (
+                st.session_state.get(draft_version_key, 0) + 1
+            )
+            st.rerun()
+
+
 def render_event_card(event, now, events):
+    """顯示一筆事項的期限、摘要、任務進度，以及修改和刪除表單。"""
     countdown, is_expired = get_countdown(
         event["due_date"],
         event["due_time"],
@@ -1096,6 +1566,7 @@ def render_event_card(event, now, events):
         key=f"bulk_delete_{event['id']}",
         disabled=st.session_state.get("pending_bulk_delete") is not None,
     )
+    # 點開事項卡片後才顯示完整欄位與修改表單，清單保持精簡。
     with st.expander(
         f"{event['course_name']}｜{event['title']}｜"
         f"{event['category']}｜{status}"
@@ -1110,6 +1581,13 @@ def render_event_card(event, now, events):
             st.write("**期限：** 無期限（不會收到到期提醒）")
         if event["summary"].strip():
             st.write(f"**公告重點：** {event['summary']}")
+        deadline_evidence = event.get("deadline_evidence", "").strip()
+        if deadline_evidence:
+            if deadline_evidence_matches(event):
+                st.success("AI 期限依據已在公告來源文字中找到。")
+            else:
+                st.warning("AI 期限依據未能自動比對來源文字，請人工核對。")
+            st.write(f"**期限依據：** {deadline_evidence}")
         if event["source_text"]:
             st.text_area(
                 "公告原文",
@@ -1118,6 +1596,7 @@ def render_event_card(event, now, events):
                 height=100,
                 disabled=True,
             )
+        render_task_plan(event, now, events)
 
         form_version = st.session_state.get("edit_form_version", 0)
         with st.form(f"edit_form_{event['id']}_{form_version}"):
@@ -1188,6 +1667,11 @@ def render_event_card(event, now, events):
                 value=event["source_text"],
                 key=f"edit_source_{event['id']}_{form_version}",
             )
+            edit_deadline_evidence = st.text_area(
+                "期限依據（AI 引用，可修改）",
+                value=event.get("deadline_evidence", ""),
+                key=f"edit_deadline_evidence_{event['id']}_{form_version}",
+            )
             edit_submitted = st.form_submit_button(
                 "儲存修改",
                 disabled=st.session_state.get("pending_bulk_delete") is not None,
@@ -1211,6 +1695,7 @@ def render_event_card(event, now, events):
                     "due_time_partial": edit_time_partial.strip(),
                     "summary": edit_summary.strip(),
                     "source_text": edit_source.strip(),
+                    "deadline_evidence": edit_deadline_evidence.strip(),
                 }
                 deadline_input_changed = any(
                     updates[field] != event.get(field, "")
@@ -1253,19 +1738,24 @@ def render_event_card(event, now, events):
                             event["id"],
                             updates,
                         )
-                        confirmation_messages = (
-                            [
+                        confirmation_messages = []
+                        if confirmation_message and (
+                            deadline_input_changed
+                            or deadline_changed
+                            or has_deadline(event)
+                        ):
+                            confirmation_messages.append(
                                 f"{event['course_name']}｜{event['title']}："
                                 f"{confirmation_message}"
-                            ]
-                            if confirmation_message
-                            and (
-                                deadline_input_changed
-                                or deadline_changed
-                                or has_deadline(event)
                             )
-                            else []
-                        )
+                        if (
+                            updates["deadline_evidence"]
+                            and not deadline_evidence_matches(updates)
+                        ):
+                            confirmation_messages.append(
+                                f"{updates['course_name']}｜{updates['title']}："
+                                "期限依據未能自動比對公告來源文字，請人工核對。"
+                            )
                         request_save_confirmation(
                             updated_events,
                             "課業事項已修改。",
@@ -1293,7 +1783,9 @@ def render_event_card(event, now, events):
             )
 
 
+# 第七區：手動輸入狀態與月曆互動
 def reset_add_chat():
+    """清空手動輸入對話的步驟、答案、訊息和暫存編輯狀態。"""
     st.session_state["add_chat_step"] = 0
     st.session_state["manual_entry_active"] = False
     st.session_state["add_chat_messages"] = []
@@ -1307,6 +1799,7 @@ def reset_add_chat():
 
 
 def record_add_chat_answer(field, value, answer_text):
+    """記錄一個欄位的答案，並把對話流程推進到下一題。"""
     step = st.session_state["add_chat_step"]
     question = st.session_state["add_chat_questions"][step][1]
     st.session_state["add_chat_messages"].append(
@@ -1324,6 +1817,7 @@ def record_add_chat_answer(field, value, answer_text):
 
 
 def render_deadline_calendar(events):
+    """顯示月份格線、日期篩選和使用者選取事項的詳細資料。"""
     if "calendar_month" not in st.session_state:
         today = date.today()
         st.session_state["calendar_month"] = date(today.year, today.month, 1)
@@ -1385,8 +1879,10 @@ def render_deadline_calendar(events):
     for column, label in zip(st.columns(7), weekday_labels):
         column.markdown(f"**{label}**")
 
+    # 用 set 快速檢查日期或事項是否已選取，並決定按鈕樣式。
     selected_date_values = set(st.session_state["calendar_selected_dates"])
     selected_event_ids = set(st.session_state["calendar_selected_event_ids"])
+    # calendar 模組把當月切成週；空白的 day 代表該格不屬於本月。
     for week in calendar.Calendar(
         firstweekday=calendar.MONDAY
     ).monthdayscalendar(month.year, month.month):
@@ -1413,6 +1909,7 @@ def render_deadline_calendar(events):
                 on_click=toggle_calendar_date,
                 args=(current_date.isoformat(),),
             )
+            # 每個日期格下方列出符合篩選條件、且在該日到期的事項。
             for event in day_events:
                 course_name = str(event.get("course_name", ""))[:4]
                 category = event.get("category") or "未分類"
@@ -1428,6 +1925,7 @@ def render_deadline_calendar(events):
                     args=(event["id"],),
                 )
 
+    # 選取日期後，在月曆下方列出該日期事項的到期時間。
     selected_date_values = sorted(st.session_state["calendar_selected_dates"])
     if selected_date_values:
         for selected_date_value in selected_date_values:
@@ -1453,6 +1951,7 @@ def render_deadline_calendar(events):
     else:
         st.caption("點選一個或多個日期查看事項；再次點選可取消選取。")
 
+    # 日期選取和事項選取分開處理；此清單顯示使用者特別點選的事項詳情。
     selected_event_ids = set(st.session_state["calendar_selected_event_ids"])
     selected_events = [
         event for event in events if event["id"] in selected_event_ids
@@ -1498,8 +1997,82 @@ def render_deadline_calendar(events):
         )
 
 
+# 第八區：首頁提醒與詳細內容
+def render_alert_event_details(event, widget_prefix):
+    """在可展開提醒中顯示事項欄位、進度、依據及公告原文。"""
+    st.write(f"**課程：** {event['course_name']}")
+    st.write(f"**事項：** {event['title']}")
+    st.write(f"**類別：** {event['category']}")
+    if has_deadline(event):
+        st.write(f"**到期時間：** {event['due_date']} {event['due_time']}")
+    else:
+        partial_deadline = format_partial_deadline(event)
+        if partial_deadline:
+            st.write(f"**期限資訊：** {partial_deadline}（期限未完整，不會提醒）")
+        else:
+            st.write("**期限：** 無期限")
+
+    summary = event.get("summary", "")
+    if isinstance(summary, str) and summary.strip():
+        st.write(f"**公告重點：** {summary}")
+
+    evidence = event.get("deadline_evidence", "")
+    if isinstance(evidence, str) and evidence.strip():
+        if deadline_evidence_matches(event):
+            st.success(f"期限依據：{evidence}")
+        else:
+            st.warning(f"期限依據（請人工核對）：{evidence}")
+
+    task_steps = event.get("task_steps", [])
+    if task_steps:
+        completed_count = sum(step["completed"] for step in task_steps)
+        st.write(f"**任務進度：** {completed_count}／{len(task_steps)}")
+        for step in task_steps:
+            status = "已完成" if step["completed"] else "未完成"
+            target_date = (
+                f"（建議日期：{step['target_date']}）"
+                if step["target_date"]
+                else ""
+            )
+            st.write(f"- {status}：{step['title']}{target_date}")
+
+    source_text = event.get("source_text", "")
+    if isinstance(source_text, str) and source_text.strip():
+        st.text_area(
+            "公告原文",
+            value=source_text,
+            key=f"alert_source_{widget_prefix}_{event['id']}",
+            height=120,
+            disabled=True,
+        )
+
+
 def render_dashboard_alerts(events, now, test_mode):
+    """把未來期限密集度、24 小時急件和待處理提醒顯示在首頁。"""
+    deadline_density = get_deadline_density(events, now, window_days=7)
+    deadline_count = sum(len(day_events) for day_events in deadline_density.values())
+    st.subheader("未來 7 日期限密集度")
+    st.caption("只統計完整且尚未到期的期限；筆數代表期限密度，不是工時估算。")
+    st.caption("點選事項列可展開查看具體內容。")
+    if deadline_density:
+        st.caption(f"未來 7 天共有 {deadline_count} 筆期限。")
+        for due_date, day_events in sorted(deadline_density.items()):
+            if len(day_events) > 1:
+                st.warning(f"{due_date.isoformat()}：{len(day_events)} 筆期限")
+            for event in day_events:
+                with st.expander(
+                    f"{event['course_name']}｜{event['title']}｜"
+                    f"{due_date.isoformat()} {event['due_time']}"
+                ):
+                    render_alert_event_details(
+                        event,
+                        f"density_{event['id']}",
+                    )
+    else:
+        st.info("未來 7 天沒有完整且尚未到期的期限。")
+
     st.subheader("24 小時內到期")
+    st.caption("點選事項列可展開查看具體內容。")
     urgent_events = []
     for event in events:
         due_datetime = parse_due_datetime(event)
@@ -1512,17 +2085,17 @@ def render_dashboard_alerts(events, now, test_mode):
     if urgent_events:
         for event in urgent_events:
             countdown, _ = get_countdown(event["due_date"], event["due_time"], now)
-            message = (
-                f"**{event['course_name']}｜{event['title']}**　"
+            with st.expander(
+                f"{event['course_name']}｜{event['title']}　"
                 f"{event['due_date']} {event['due_time']}（{countdown}）"
-            )
-            if event["summary"].strip():
-                message += f"\n\n{event['summary']}"
-            st.warning(message)
+            ):
+                st.warning("此事項將於 24 小時內到期。")
+                render_alert_event_details(event, f"urgent_{event['id']}")
     else:
         st.info("目前沒有 24 小時內到期的事項。")
 
     st.subheader("即將到期事項")
+    st.caption("點選提醒列可展開查看具體內容；標記已讀仍須按旁邊按鈕。")
     if "test_dismissed_reminders" not in st.session_state:
         st.session_state["test_dismissed_reminders"] = []
     dismissed_reminders = (
@@ -1534,12 +2107,19 @@ def render_dashboard_alerts(events, now, test_mode):
         dismissed_reminders,
     )
     if pending_reminders:
+        events_by_id = {event["id"]: event for event in events}
         for reminder in pending_reminders:
             columns = st.columns([5, 1])
-            columns[0].info(
+            reminder_event = events_by_id[reminder["event_id"]]
+            with columns[0].expander(
                 f"{reminder['course_name']}｜{reminder['title']}："
                 f"{reminder['label']}提醒"
-            )
+            ):
+                st.info(f"{reminder['label']}提醒")
+                render_alert_event_details(
+                    reminder_event,
+                    f"pending_{reminder['code']}",
+                )
             button_key = (
                 f"read_{reminder['event_id']}_{reminder['code']}_"
                 f"{'test' if test_mode else 'normal'}"
@@ -1592,12 +2172,16 @@ def render_dashboard_alerts(events, now, test_mode):
         st.info("目前沒有未過期且已讀的提醒。")
 
 
+# 第九區：組合所有資料與畫面流程
 def main():
+    """建立 Streamlit 主頁，載入資料並依序顯示新增、提醒和期限清單。"""
+    # 先設定瀏覽器分頁資訊，再顯示標題與上一個操作留下的提示。
     st.set_page_config(page_title="課程公告期限儀表板", page_icon="📚", layout="wide")
     st.title("📚 課程公告期限儀表板")
     st.caption("把課程公告整理成可確認、可追蹤的課業期限。")
     show_flash_message()
 
+    # 測試時間只存在本次頁面狀態，方便模擬提醒而不改電腦時間。
     if st.sidebar.button("重新整理資料"):
         st.rerun()
 
@@ -1611,21 +2195,25 @@ def main():
     if test_mode:
         st.sidebar.info(f"目前使用測試時間：{now:%Y-%m-%d %H:%M}")
 
+    # 從 JSON 讀取正式事項；讀取失敗時停止頁面，避免誤當成空資料。
     try:
         events = load_events()
     except (OSError, ValueError) as error:
         st.error(f"無法讀取期限資料：{error}")
         st.stop()
 
+    # 急件與提醒放在新增表單前，讓使用者一開頁面就能先看到。
     render_dashboard_alerts(events, now, test_mode)
     st.divider()
     st.subheader("新增課業事項")
+    # Streamlit 每次互動都會重跑程式，因此用 session_state 保留輸入進度。
     if "add_chat_step" not in st.session_state:
         reset_add_chat()
     else:
         st.session_state.setdefault("add_chat_questions", CHAT_QUESTIONS)
         st.session_state.setdefault("add_chat_answer_message_indexes", {})
 
+    # 成功儲存 AI 草稿後才清空輸入；失敗時保留文字供使用者修正。
     if st.session_state.pop("clear_ai_announcement_inputs", False):
         st.session_state["ai_course_hint"] = ""
         st.session_state["ai_announcement_text"] = ""
@@ -1633,6 +2221,7 @@ def main():
             st.session_state.get("ai_image_upload_version", 0) + 1
         )
 
+    # AI 公告流程：圖片或文字擇一輸入，模型回傳內容先作為草稿。
     with st.expander(
         "AI 公告整理",
         expanded=bool(st.session_state.get("ai_drafts")),
@@ -1642,6 +2231,7 @@ def main():
             "圖片輸入會增加 API 用量。請先移除不必要的個人資料。"
             "原始圖片不會寫入期限資料檔；AI 只會產生草稿，不會直接儲存。"
         )
+        # 版本號讓上傳元件在需要清空時換一個 key，重建為空白元件。
         image_upload_version = st.session_state.get("ai_image_upload_version", 0)
         ai_announcement_images = st.file_uploader(
             "公告圖片（PNG、JPG、JPEG、WEBP；最多 5 張）",
@@ -1670,6 +2260,7 @@ def main():
                 "圖片辨識出的公告文字會作為草稿來源；整理後請對照上方圖片核對。"
             )
 
+        # 表單提交後才呼叫 Gemini，避免每次畫面重跑都重複送出公告。
         with st.form("ai_announcement_form"):
             ai_course_hint = st.text_input(
                 "課程名稱（可選）",
@@ -1708,6 +2299,7 @@ def main():
                 except (ValueError, genai.errors.APIError) as error:
                     st.error(f"公告整理失敗：{error}")
 
+        # 將模型草稿逐筆交給使用者編輯、選取，並在寫檔前做驗證。
         ai_drafts = st.session_state.get("ai_drafts")
         if ai_drafts:
             st.info(
@@ -1723,6 +2315,7 @@ def main():
             draft_version = st.session_state.get("ai_draft_version", 0)
             edited_drafts = []
             with st.form(f"ai_drafts_form_{draft_version}"):
+                # enumerate 同時提供第幾筆與草稿內容，便於產生不同的元件 key。
                 for index, ai_draft in enumerate(ai_drafts):
                     st.markdown(
                         f"#### 第 {index + 1} 筆："
@@ -1770,11 +2363,37 @@ def main():
                         value=ai_draft["summary"],
                         key=f"ai_draft_summary_{draft_version}_{index}",
                     )
+                    draft_deadline_evidence = st.text_area(
+                        "期限原文依據（請核對 AI 引用）",
+                        value=ai_draft.get("deadline_evidence", ""),
+                        key=f"ai_draft_evidence_{draft_version}_{index}",
+                    )
                     draft_source = st.text_area(
                         "公告來源文字（圖片輸入為 AI 辨識文字）",
                         value=ai_draft["source_text"],
                         key=f"ai_draft_source_{draft_version}_{index}",
                     )
+                    evidence_event = {
+                        "deadline_evidence": draft_deadline_evidence,
+                        "source_text": draft_source,
+                    }
+                    has_deadline_input = bool(
+                        draft_due_date.strip() or draft_due_time.strip()
+                    )
+                    if draft_deadline_evidence.strip():
+                        if deadline_evidence_matches(evidence_event):
+                            st.success("期限原文依據與來源文字相符。")
+                        else:
+                            st.warning(
+                                "期限原文依據未能在來源文字中找到，"
+                                "請對照公告人工核對。"
+                            )
+                    elif has_deadline_input:
+                        st.warning(
+                            "AI 未提供期限原文依據，請對照公告人工核對期限。"
+                        )
+                    else:
+                        st.info("此草稿未辨識到期限，無需期限原文依據。")
                     edited_drafts.append(
                         {
                             "include": include_draft,
@@ -1784,6 +2403,7 @@ def main():
                             "due_date": draft_due_date,
                             "due_time": draft_due_time,
                             "summary": draft_summary,
+                            "deadline_evidence": draft_deadline_evidence,
                             "source_text": draft_source,
                         }
                     )
@@ -1792,6 +2412,7 @@ def main():
                 )
                 discard_ai_drafts = st.form_submit_button("捨棄全部草稿")
 
+            # 捨棄只清除暫存；儲存流程會先驗證所有勾選項目再一次更新清單。
             if discard_ai_drafts:
                 st.session_state.pop("pending_deadline_save", None)
                 st.session_state["ai_drafts"] = None
@@ -1835,6 +2456,26 @@ def main():
                                 f"{event['course_name']}｜{event['title']}："
                                 f"{confirmation_message}"
                             )
+                        has_deadline_reference = any(
+                            event.get(field, "").strip()
+                            for field in (
+                                "due_date",
+                                "due_time",
+                                "due_date_partial",
+                                "due_time_partial",
+                            )
+                        )
+                        if has_deadline_reference:
+                            if not event.get("deadline_evidence", "").strip():
+                                confirmation_messages.append(
+                                    f"{event['course_name']}｜{event['title']}："
+                                    "AI 未提供期限原文依據，請人工核對期限。"
+                                )
+                            elif not deadline_evidence_matches(event):
+                                confirmation_messages.append(
+                                    f"{event['course_name']}｜{event['title']}："
+                                    "期限依據未能自動比對公告來源文字，請人工核對。"
+                                )
 
                 if not any(draft["include"] for draft in edited_drafts):
                     st.warning("請至少勾選一筆要儲存的事項。")
@@ -1871,6 +2512,7 @@ def main():
 
         render_pending_save_confirmation(location="ai_drafts")
 
+        # API 測試使用固定字串，不會把使用者的公告送出。
         st.caption("連線測試只傳送固定文字，不會傳送課程公告或期限資料。")
         if st.button("測試 Gemini API 連線", key="gemini_connection_test"):
             api_key = st.secrets.get("GEMINI_API_KEY")
@@ -1892,6 +2534,7 @@ def main():
                     else:
                         st.error("Gemini API 已回應，但沒有傳回文字。")
 
+    # 手動流程用一個欄位字典記住答案，每次只顯示目前需要回答的問題。
     manual_flow_active = (
         st.session_state.get("manual_entry_active", False)
         or st.session_state["add_chat_step"] > 0
@@ -1909,12 +2552,14 @@ def main():
             "若已選完整日期後要改用不完整日期，請先清除已選日期。"
         )
 
+        # 依序重畫已保存的聊天訊息，讓 Streamlit 重跑後對話仍完整。
         for chat_message in st.session_state["add_chat_messages"]:
             with st.chat_message(chat_message["role"]):
                 st.write(chat_message["content"])
 
         chat_step = st.session_state["add_chat_step"]
         chat_questions = st.session_state["add_chat_questions"]
+        # 尚未回答完時顯示下一題；不同 answer_type 會使用對應輸入元件。
         if chat_step < len(chat_questions):
             field, question, answer_type = chat_questions[chat_step]
             with st.chat_message("assistant"):
@@ -2017,6 +2662,7 @@ def main():
                             key=f"add_chat_skip_{field}",
                         )
 
+            # 先把不同元件的值轉成文字，再檢查衝突與必填欄位。
             if submitted or skipped:
                 st.session_state["manual_entry_active"] = True
                 if skipped:
@@ -2056,6 +2702,7 @@ def main():
                         answer_text,
                     )
 
+        # 已完成逐題輸入後，可以指定欄位修改；修改仍不會立即寫入檔案。
         elif st.session_state["add_chat_edit_field"] is not None:
             draft_event = st.session_state["add_chat_draft"]
             edit_field = st.session_state["add_chat_edit_field"]
@@ -2138,6 +2785,7 @@ def main():
                             value=time_partial_value,
                             key=f"edit_chat_partial_{edit_field}_{edit_version}",
                         )
+                    # 最後顯示整理好的預覽；只有按「確認加入」才進入正式儲存流程。
                     else:
                         label = "你的摘要" if edit_field == "summary" else "公告原文"
                         answer = st.text_area(
@@ -2302,6 +2950,7 @@ def main():
 
         render_pending_save_confirmation(location="manual_add")
 
+    # 期限清單區：先產生課程／類別篩選結果，再共用於月曆與列表。
     st.divider()
     st.subheader("期限清單")
     course_options = ["全部"]
@@ -2319,6 +2968,7 @@ def main():
         render_deadline_calendar(visible_events)
     st.divider()
 
+    # 上方批次操作讀取 checkbox 的布林值，組成已選取事項 ID 清單。
     all_event_ids = [event["id"] for event in events]
     visible_event_ids = [event["id"] for event in visible_events]
     selected_event_ids = [
@@ -2426,6 +3076,7 @@ def main():
                         f"已刪除 {len(pending_events)} 筆課業事項。",
                     )
 
+    # 將篩選後事項分成未到期、已過期及無完整期限三個清單。
     upcoming_events = []
     expired_events = []
     undated_events = []
@@ -2438,6 +3089,7 @@ def main():
         else:
             upcoming_events.append(event)
 
+    # 各區塊先顯示該類事項的批次刪除控制，再逐筆呼叫共用事項卡片。
     with st.expander("尚未到期", expanded=False):
         if not upcoming_events:
             st.info("目前沒有符合條件的未到期事項。")
@@ -2465,6 +3117,7 @@ def main():
             for event in expired_events:
                 render_event_card(event, now, events)
 
+    # 只匯出具有完整日期與時間的事項；無期限或部分期限不能建立行事曆事件。
     st.divider()
     st.subheader("匯出日曆")
     dated_events = [
@@ -2489,5 +3142,6 @@ def main():
     render_pending_save_confirmation()
 
 
+# 只有直接執行 app.py 時才啟動主頁；被測試程式 import 時不會自行開頁。
 if __name__ == "__main__":
     main()

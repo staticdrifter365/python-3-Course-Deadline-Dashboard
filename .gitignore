@@ -1,8 +1,13 @@
+# Python 執行後自動產生的快取資料。
 __pycache__/
 *.py[cod]
 *.tmp
+
+# 本機安裝的套件環境，不需要加入版本控制。
 .venv/
 venv/
+
+# 私密設定檔及本機保存的課業資料。
 .env
 .streamlit/secrets.toml
 deadlines.json

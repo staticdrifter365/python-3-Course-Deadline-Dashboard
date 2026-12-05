@@ -1,2 +1,4 @@
+# Streamlit：建立網頁介面並處理使用者輸入。
 streamlit>=1.37,<2
+# Google GenAI：呼叫 Gemini 整理公告和產生任務步驟。
 google-genai

@@ -231,7 +231,7 @@ class OptionalDeadlineTests(unittest.TestCase):
 
         self.assertEqual("30號", loaded_events[0]["due_date_partial"])
         self.assertEqual("5點", loaded_events[0]["due_time_partial"])
-        self.assertNotIn("SUMMARY:期末專題", export_ics(loaded_events))
+        self.assertNotIn("SUMMARY:Python-期末專題", export_ics(loaded_events))
 
     def test_complete_date_and_time_needs_no_confirmation(self):
         """完整且有效的日期時間可直接解析，不需要額外確認提示。"""
@@ -280,7 +280,7 @@ with st.form("date_form"):
         self.assertEqual([], validate_event(event, datetime(2026, 1, 1)))
         calendar = export_ics([event])
 
-        self.assertIn("SUMMARY:期末專題", calendar)
+        self.assertIn("SUMMARY:Python-期末專題", calendar)
         self.assertNotIn("摘要：", calendar)
 
     def test_summary_must_be_text_even_when_it_is_optional(self):
@@ -360,8 +360,8 @@ with st.form("date_form"):
         )
         calendar = export_ics(events)
         self.assertEqual(1, calendar.count("BEGIN:VEVENT"))
-        self.assertIn("SUMMARY:有期限", calendar)
-        self.assertNotIn("SUMMARY:無期限", calendar)
+        self.assertIn("SUMMARY:Python-有期限", calendar)
+        self.assertNotIn("SUMMARY:Python-無期限", calendar)
 
     def test_clearing_deadline_clears_read_reminders(self):
         """清除完整期限時同步清空已讀提醒，避免舊狀態殘留。"""

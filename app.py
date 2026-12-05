@@ -1173,6 +1173,7 @@ def export_ics(events):
             continue
         end = start + timedelta(minutes=30)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        calendar_title = f"{event['course_name']}-{event['title']}"
         description_lines = [
             f"課程：{event['course_name']}",
             f"類別：{event['category']}",
@@ -1198,7 +1199,7 @@ def export_ics(events):
                 f"DTSTAMP:{stamp}",
                 f"DTSTART:{local_start.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
                 f"DTEND:{local_end.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
-                f"SUMMARY:{escape_ics_text(event['title'])}",
+                f"SUMMARY:{escape_ics_text(calendar_title)}",
                 f"DESCRIPTION:{escape_ics_text(description)}",
                 f"CATEGORIES:{escape_ics_text(event['category'])}",
             ]

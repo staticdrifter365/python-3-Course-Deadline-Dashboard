@@ -1791,6 +1791,7 @@ def reset_add_chat():
     st.session_state["manual_entry_active"] = False
     st.session_state["add_chat_messages"] = []
     st.session_state["add_chat_draft"] = {}
+    st.session_state["add_chat_unsubmitted"] = {}
     st.session_state["add_chat_questions"] = CHAT_QUESTIONS
     st.session_state["add_chat_answer_message_indexes"] = {}
     st.session_state["add_chat_edit_field"] = None
@@ -1803,15 +1804,19 @@ def record_add_chat_answer(field, value, answer_text):
     """記錄一個欄位的答案，並把對話流程推進到下一題。"""
     step = st.session_state["add_chat_step"]
     question = st.session_state["add_chat_questions"][step][1]
-    st.session_state["add_chat_messages"].append(
-        {"role": "assistant", "content": question}
-    )
-    st.session_state["add_chat_messages"].append(
-        {"role": "user", "content": answer_text}
-    )
-    st.session_state["add_chat_answer_message_indexes"][field] = (
-        len(st.session_state["add_chat_messages"]) - 1
-    )
+    messages = st.session_state["add_chat_messages"]
+    indexes = st.session_state["add_chat_answer_message_indexes"]
+    if field in indexes:
+        messages[indexes[field]]["content"] = answer_text
+    else:
+        messages.extend(
+            [
+                {"role": "assistant", "content": question},
+                {"role": "user", "content": answer_text},
+            ]
+        )
+        indexes[field] = len(messages) - 1
+    st.session_state["add_chat_unsubmitted"].pop(field, None)
     st.session_state["add_chat_draft"][field] = value
     st.session_state["add_chat_step"] = step + 1
     st.rerun()
@@ -2553,16 +2558,38 @@ def main():
             "若已選完整日期後要改用不完整日期，請先清除已選日期。"
         )
 
+        if st.session_state["add_chat_step"] < len(CHAT_QUESTIONS):
+            if st.button("取消整個填答", key="add_chat_cancel_in_progress"):
+                pending = st.session_state.get("pending_deadline_save")
+                if pending and pending["reset_chat"]:
+                    st.session_state.pop("pending_deadline_save")
+                reset_add_chat()
+                st.session_state["add_chat_course_name"] = ""
+                st.rerun()
+
         # 依序重畫已保存的聊天訊息，讓 Streamlit 重跑後對話仍完整。
-        for chat_message in st.session_state["add_chat_messages"]:
+        chat_step = st.session_state["add_chat_step"]
+        for chat_message in st.session_state["add_chat_messages"][: 2 * chat_step]:
             with st.chat_message(chat_message["role"]):
                 st.write(chat_message["content"])
 
-        chat_step = st.session_state["add_chat_step"]
         chat_questions = st.session_state["add_chat_questions"]
         # 尚未回答完時顯示下一題；不同 answer_type 會使用對應輸入元件。
         if chat_step < len(chat_questions):
             field, question, answer_type = chat_questions[chat_step]
+            saved_answer = st.session_state["add_chat_draft"].get(field, "")
+            saved_partial = ""
+            if answer_type in ("date", "time"):
+                parse_answer = (
+                    parse_complete_date if answer_type == "date" else parse_complete_time
+                )
+                complete_answer = parse_answer(saved_answer)
+                saved_partial = saved_answer if complete_answer is None else ""
+                saved_answer = complete_answer
+            unsubmitted = st.session_state.setdefault("add_chat_unsubmitted", {})
+            saved_answer, saved_partial = unsubmitted.get(
+                field, (saved_answer, saved_partial)
+            )
             with st.chat_message("assistant"):
                 st.write(question)
                 with st.form(f"add_chat_form_{chat_step}"):
@@ -2570,6 +2597,7 @@ def main():
                     if answer_type == "text":
                         answer = st.text_input(
                             "你的回答",
+                            value=saved_answer,
                             key=f"add_chat_{field}",
                         )
                         submitted = st.form_submit_button(
@@ -2581,6 +2609,7 @@ def main():
                         answer = st.selectbox(
                             "類別",
                             CATEGORIES,
+                            index=CATEGORIES.index(saved_answer or CATEGORIES[0]),
                             key=f"add_chat_{field}",
                         )
                         submitted = st.form_submit_button(
@@ -2592,11 +2621,12 @@ def main():
                         date_widget_key = f"add_chat_{field}"
                         answer = st.date_input(
                             "到期日期",
-                            value=None,
+                            value=saved_answer,
                             key=date_widget_key,
                         )
                         partial_answer = st.text_input(
                             "或輸入月／日或不完整日期（例如：12/28、30號）",
+                            value=saved_partial,
                             key=f"add_chat_partial_{field}",
                         )
                         st.form_submit_button(
@@ -2617,12 +2647,13 @@ def main():
                     elif answer_type == "time":
                         answer = st.time_input(
                             "到期時間",
-                            value=None,
+                            value=saved_answer,
                             step=60,
                             key=f"add_chat_{field}",
                         )
                         partial_answer = st.text_input(
                             "或輸入不完整時間（例如：5點）",
+                            value=saved_partial,
                             key=f"add_chat_partial_{field}",
                         )
                         buttons = st.columns(2)
@@ -2637,6 +2668,7 @@ def main():
                     elif answer_type == "summary":
                         answer = st.text_area(
                             "你的摘要",
+                            value=saved_answer,
                             key=f"add_chat_{field}",
                         )
                         buttons = st.columns(2)
@@ -2651,6 +2683,7 @@ def main():
                     else:
                         answer = st.text_area(
                             "公告原文（可留白）",
+                            value=saved_answer,
                             key=f"add_chat_{field}",
                         )
                         buttons = st.columns(2)
@@ -2662,6 +2695,15 @@ def main():
                             "略過",
                             key=f"add_chat_skip_{field}",
                         )
+
+                    back = chat_step > 0 and st.form_submit_button(
+                        "上一題", key="add_chat_back"
+                    )
+
+            if back:
+                unsubmitted[field] = (answer, partial_answer)
+                st.session_state["add_chat_step"] = chat_step - 1
+                st.rerun()
 
             # 先把不同元件的值轉成文字，再檢查衝突與必填欄位。
             if submitted or skipped:

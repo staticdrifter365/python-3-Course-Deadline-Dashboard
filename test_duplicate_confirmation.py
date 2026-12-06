@@ -44,6 +44,40 @@ app.render_pending_save_confirmation()
 class DuplicateConfirmationTests(unittest.TestCase):
     """驗證二次確認表單能嵌入不同新增流程並阻止未確認儲存。"""
 
+    def test_manual_previous_question_preserves_answers(self):
+        """返回上一題後可修改答案，並保留尚未送出的下一題內容。"""
+        app_test = AppTest.from_string(
+            "from unittest.mock import patch\n"
+            "import app\n"
+            "with patch.object(app, 'load_events', return_value=[]):\n"
+            "    app.main()\n"
+        ).run()
+        self.assertFalse(any(button.label == "上一題" for button in app_test.button))
+        app_test.text_input(key="add_chat_course_name").set_value("代數")
+        app_test.button(key="add_chat_submit_course_name").click().run()
+
+        app_test.text_input(key="add_chat_title").set_value("期末報告")
+        app_test.button(key="add_chat_back").click().run()
+        self.assertEqual("代數", app_test.text_input(key="add_chat_course_name").value)
+
+        app_test.text_input(key="add_chat_course_name").set_value("線性代數")
+        app_test.button(key="add_chat_submit_course_name").click().run()
+        self.assertEqual("期末報告", app_test.text_input(key="add_chat_title").value)
+        app_test.button(key="add_chat_submit_title").click().run()
+        self.assertEqual(4, len(app_test.session_state["add_chat_messages"]))
+
+        app_test.button(key="add_chat_submit_category").click().run()
+        app_test.text_input(key="add_chat_partial_due_date").set_value("30號")
+        app_test.button(key="add_chat_submit_due_date").click().run()
+        app_test.button(key="add_chat_back").click().run()
+        self.assertEqual("30號", app_test.text_input(key="add_chat_partial_due_date").value)
+        self.assertEqual([], app_test.exception)
+
+        app_test.button(key="add_chat_cancel_in_progress").click().run()
+        self.assertEqual({}, app_test.session_state["add_chat_draft"])
+        self.assertEqual({}, app_test.session_state["add_chat_unsubmitted"])
+        self.assertEqual("", app_test.text_input(key="add_chat_course_name").value)
+
     def test_ai_confirmation_is_nested_under_ai_drafts(self):
         """AI 草稿的確認表單會顯示在 AI 公告整理區塊內。"""
         pending = {
